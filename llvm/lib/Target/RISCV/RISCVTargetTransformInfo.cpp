@@ -1291,6 +1291,13 @@ RISCVTTIImpl::getIntrinsicInstrCost(const IntrinsicCostAttributes &ICA,
                                     TTI::TargetCostKind CostKind) const {
   auto *RetTy = ICA.getReturnType();
   switch (ICA.getID()) {
+  case Intrinsic::riscv_crypdom_lf_c:
+  case Intrinsic::riscv_crypdom_lf_d:
+  case Intrinsic::riscv_crypdom_sf_c:
+  case Intrinsic::riscv_crypdom_sf_d:
+  case Intrinsic::riscv_crypdom_setoid:
+  case Intrinsic::riscv_crypdom_rstoid:
+    return 1;
   case Intrinsic::lrint:
   case Intrinsic::llrint:
   case Intrinsic::lround:

@@ -23947,6 +23947,14 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
     Chain = RetValue.getValue(1);
     Glue = RetValue.getValue(2);
 
+    if (IsCrypDomRawCall && VA.getLocVT() == MVT::i64 &&
+        (VA.getLocReg() == RISCV::X10 || VA.getLocReg() == RISCV::X11)) {
+      RetValue = DAG.getNode(
+          ISD::INTRINSIC_WO_CHAIN, DL, MVT::i64,
+          DAG.getTargetConstant(Intrinsic::riscv_crypdom_rstoid, DL, XLenVT),
+          RetValue);
+    }
+
     if (VA.getLocVT() == MVT::i32 && VA.getValVT() == MVT::f64) {
       assert(VA.needsCustom());
       SDValue RetValue2 = DAG.getCopyFromReg(Chain, DL, RVLocs[++i].getLocReg(),

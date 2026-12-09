@@ -20,12 +20,16 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IntrinsicsRISCV.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Pass.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
@@ -73,6 +77,13 @@ bool shouldIndirectGlobal(const GlobalVariable *GV) {
       Sec == "llvm.metadata")
     return false;
   return true;
+}
+
+bool isLibCrypDomName(StringRef Name) {
+  return Name == "qsort" || Name == "bsearch" || Name == "getopt" ||
+         Name == "getopt_long" || Name == "pthread_create" ||
+         Name == "pthread_join" || Name == "__crypdom_wrap_argv" ||
+         Name == "__crypdom_wrap_envp";
 }
 
 bool isHeapAllocatorName(StringRef Name) {
@@ -276,23 +287,12 @@ void verifyCrypDomIR(Module &M) {
   }
 }
 
-} // namespace
-
-PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
-                                                  ModuleAnalysisManager &AM) {
-  if (!isCrypDomEnabled(M))
-    return PreservedAnalyses::all();
-
-  // Idempotency guard (e.g. if IR was already lowered before opt/llc).
-  if (M.getModuleFlag("crypdom-early-lowered")) {
-    verifyCrypDomIR(M);
-    return PreservedAnalyses::all();
-  }
-
+/// Lower all !crypdom !{formR, fid} LoadInst/StoreInst to lf.{c,d}/sf.{c,d}.
+/// Runs early (PipelineStart) so mid-end passes cannot drop !crypdom metadata,
+/// and is also called defensively at LateLower entry if invoked directly.
+bool lowerCrypDomMemOps(Module &M) {
   LLVMContext &Ctx = M.getContext();
   Type *PtrTy = PointerType::getUnqual(Ctx);
-  Type *I8Ty = Type::getInt8Ty(Ctx);
-  Type *I32Ty = Type::getInt32Ty(Ctx);
   Type *I64Ty = Type::getInt64Ty(Ctx);
 
   Function *LfCFn =
@@ -303,12 +303,237 @@ PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_sf_c);
   Function *SfDFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_sf_d);
+
+  bool Changed = false;
+  for (Function &F : M) {
+    if (F.isDeclaration())
+      continue;
+    if (isRawFunction(F)) {
+      for (BasicBlock &BB : F)
+        for (Instruction &I : BB)
+          if (I.getMetadata("crypdom")) {
+            I.setMetadata("crypdom", nullptr);
+            Changed = true;
+          }
+      continue;
+    }
+
+    SmallVector<Instruction *, 32> ToLower;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        if ((isa<LoadInst>(&I) || isa<StoreInst>(&I)) &&
+            I.getMetadata("crypdom")) {
+          ToLower.push_back(&I);
+        }
+      }
+    }
+    for (Instruction *I : ToLower) {
+      MDNode *MD = I->getMetadata("crypdom");
+      uint64_t FormR =
+          mdconst::extract<ConstantInt>(MD->getOperand(0))->getZExtValue();
+      uint64_t FID =
+          mdconst::extract<ConstantInt>(MD->getOperand(1))->getZExtValue() & 7U;
+      IRBuilder<> B(I);
+      Value *FidVal = ConstantInt::get(I64Ty, FID);
+
+      if (auto *LI = dyn_cast<LoadInst>(I)) {
+        Value *Ptr = LI->getPointerOperand();
+        Type *ValTy = LI->getType();
+        Value *Res = nullptr;
+        if (FormR != 0) {
+          Res = B.CreateCall(LfCFn, {Ptr, FidVal}, LI->getName());
+          if (ValTy != PtrTy) {
+            if (ValTy->isIntegerTy(64))
+              Res = B.CreatePtrToInt(Res, ValTy);
+            else
+              Res = B.CreateBitCast(Res, ValTy);
+          }
+        } else {
+          Res = B.CreateCall(LfDFn, {Ptr, FidVal}, LI->getName());
+          if (ValTy != I64Ty) {
+            if (ValTy->isPointerTy())
+              Res = B.CreateIntToPtr(Res, ValTy);
+            else
+              Res = B.CreateBitCast(Res, ValTy);
+          }
+        }
+        LI->replaceAllUsesWith(Res);
+        LI->eraseFromParent();
+      } else if (auto *SI = dyn_cast<StoreInst>(I)) {
+        Value *Val = SI->getValueOperand();
+        Value *Ptr = SI->getPointerOperand();
+        if (FormR != 0) {
+          if (Val->getType() != PtrTy) {
+            if (Val->getType()->isIntegerTy(64))
+              Val = B.CreateIntToPtr(Val, PtrTy);
+            else
+              Val = B.CreateBitCast(Val, PtrTy);
+          }
+          B.CreateCall(SfCFn, {Val, Ptr, FidVal});
+        } else {
+          if (Val->getType() != I64Ty) {
+            if (Val->getType()->isPointerTy())
+              Val = B.CreatePtrToInt(Val, I64Ty);
+            else
+              Val = B.CreateBitCast(Val, I64Ty);
+          }
+          B.CreateCall(SfDFn, {Val, Ptr, FidVal});
+        }
+        SI->eraseFromParent();
+      }
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
+/// Find the optimal dominating insertion point for loading @__crypdom_got.GV
+/// inside Function F: placed in the nearest common dominator of all reachable
+/// uses, hoisted out of enclosing loops to their preheader when possible, and
+/// sunk to the earliest use in DomBB so cold paths (e.g. error strings) do not
+/// increase register pressure in the hot path.
+Instruction *findGotInsertPoint(Function &F, GlobalVariable *GV,
+                                const DominatorTree &DT,
+                                const LoopInfo &LI,
+                                Instruction *PostAllocaPt) {
+  BasicBlock *DomBB = nullptr;
+  SmallPtrSet<Instruction *, 8> DirectUsersInAnyBB;
+  for (BasicBlock &BB : F) {
+    if (!DT.isReachableFromEntry(&BB))
+      continue;
+    for (Instruction &I : BB) {
+      if (isa<DbgInfoIntrinsic>(&I))
+        continue;
+      if (auto *PN = dyn_cast<PHINode>(&I)) {
+        for (unsigned k = 0, E = PN->getNumIncomingValues(); k < E; ++k) {
+          if (PN->getIncomingValue(k) == GV) {
+            BasicBlock *Pred = PN->getIncomingBlock(k);
+            if (DT.isReachableFromEntry(Pred))
+              DomBB = DomBB ? DT.findNearestCommonDominator(DomBB, Pred) : Pred;
+          }
+        }
+      } else {
+        bool UsesGV = false;
+        for (const Use &U : I.operands()) {
+          if (U.get() == GV) {
+            UsesGV = true;
+            break;
+          }
+        }
+        if (UsesGV) {
+          DirectUsersInAnyBB.insert(&I);
+          DomBB = DomBB ? DT.findNearestCommonDominator(DomBB, &BB) : &BB;
+        }
+      }
+    }
+  }
+  if (!DomBB)
+    return PostAllocaPt;
+
+  // Hoist out of any enclosing loop into its preheader / dominating block.
+  while (Loop *L = LI.getLoopFor(DomBB)) {
+    if (BasicBlock *Pre = L->getLoopPreheader()) {
+      DomBB = Pre;
+    } else if (DomTreeNode *N = DT.getNode(L->getHeader());
+               N && N->getIDom() && N->getIDom()->getBlock()) {
+      DomBB = N->getIDom()->getBlock();
+    } else {
+      break;
+    }
+  }
+
+  // Within DomBB, insert right before the earliest direct use (respecting
+  // entry-block allocas), or right before the terminator if no direct use is
+  // in DomBB.
+  if (DomBB == &F.getEntryBlock()) {
+    bool PastAllocas = false;
+    for (Instruction &I : *DomBB) {
+      if (&I == PostAllocaPt)
+        PastAllocas = true;
+      if (PastAllocas && DirectUsersInAnyBB.count(&I))
+        return &I;
+    }
+    return DomBB->getTerminator();
+  }
+  for (Instruction &I : *DomBB) {
+    if (isa<PHINode>(&I))
+      continue;
+    if (DirectUsersInAnyBB.count(&I))
+      return &I;
+  }
+  return DomBB->getTerminator();
+}
+
+} // namespace
+
+PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
+                                                  ModuleAnalysisManager &AM) {
+  if (!isCrypDomEnabled(M))
+    return PreservedAnalyses::all();
+
+  if (lowerCrypDomMemOps(M))
+    return PreservedAnalyses::none();
+  return PreservedAnalyses::all();
+}
+
+static bool runCrypDomLateLower(Module &M) {
+  if (!isCrypDomEnabled(M))
+    return false;
+
+  // Defensive: ensure any !crypdom metadata (e.g. direct llc input) is lowered.
+  lowerCrypDomMemOps(M);
+
+  if (M.getModuleFlag("crypdom-early-lowered")) {
+    verifyCrypDomIR(M);
+    return false;
+  }
+
+  LLVMContext &Ctx = M.getContext();
+  Type *PtrTy = PointerType::getUnqual(Ctx);
+  Type *I8Ty = Type::getInt8Ty(Ctx);
+  Type *I32Ty = Type::getInt32Ty(Ctx);
+  Type *I64Ty = Type::getInt64Ty(Ctx);
+
+  Function *LfCFn =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_lf_c);
   Function *SetOidFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_setoid);
   Function *RstOidFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_rstoid);
 
   uint64_t GotFID = (getCrypDomFidMode(M) == "off") ? 0ULL : kFID_GP;
+
+  // Step -1: Mark any mid-end synthesized libc/libm declarations (e.g. bcmp,
+  // puts, fwrite, memcmp, memcpy, memset created by SimplifyLibCalls or
+  // LoopIdiomRecognize) as crypdom-raw so they always lower through SWITCHS.
+  TargetLibraryInfoImpl TLII(Triple(M.getTargetTriple()));
+  TargetLibraryInfo TLI(TLII);
+  for (Function &F : M) {
+    if (!F.isDeclaration() || F.isIntrinsic() || F.hasFnAttribute("crypdom-raw"))
+      continue;
+    if (isLibCrypDomName(F.getName()))
+      continue;
+    LibFunc LF;
+    if (TLI.getLibFunc(F, LF))
+      F.addFnAttr("crypdom-raw");
+  }
+
+  // Step 0: Promote mutable defined globals of size >= 8 bytes to at least
+  // 8-byte alignment so kernel copyin/copyout & CrypDom 8-byte accesses never
+  // fall off an alignment cliff (e.g. char buf[8192] landing at %8 == 4).
+  const DataLayout &DL = M.getDataLayout();
+  for (GlobalVariable &GV : M.globals()) {
+    if (!GV.isDeclaration() && !GV.isConstant() && shouldIndirectGlobal(&GV)) {
+      Type *ValTy = GV.getValueType();
+      if (ValTy->isSized()) {
+        TypeSize Sz = DL.getTypeAllocSize(ValTy);
+        if (!Sz.isScalable() && Sz.getFixedValue() >= 8 &&
+            GV.getAlign().valueOrOne() < Align(8)) {
+          GV.setAlignment(Align(8));
+        }
+      }
+    }
+  }
 
   // Map GlobalVariable -> @__crypdom_got.<GV> constant pointer slot.
   DenseMap<GlobalVariable *, GlobalVariable *> GotSlotMap;
@@ -330,26 +555,22 @@ PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
   };
 
   for (Function &F : M) {
-    if (F.isDeclaration())
+    if (F.isDeclaration() || isRawFunction(F))
       continue;
-
-    if (isRawFunction(F)) {
-      // Defensive: strip any accidental !crypdom metadata in __raw functions.
-      for (BasicBlock &BB : F)
-        for (Instruction &I : BB)
-          if (I.getMetadata("crypdom"))
-            I.setMetadata("crypdom", nullptr);
-      continue;
-    }
 
     // ------------------------------------------------------------------
-    // Step 1: Global Object .crypdom_got Indirection
+    // Step 1: Dominator & Loop-Aware Global .crypdom_got Indirection
     // ------------------------------------------------------------------
     expandCrypDomConstExprsInFunction(F);
+
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
 
     SmallVector<GlobalVariable *, 16> UsedGlobals;
     SmallPtrSet<GlobalVariable *, 16> UsedGlobalSet;
     for (BasicBlock &BB : F) {
+      if (!DT.isReachableFromEntry(&BB))
+        continue;
       for (Instruction &I : BB) {
         if (isa<DbgInfoIntrinsic>(&I))
           continue;
@@ -363,23 +584,28 @@ PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
     }
 
     if (!UsedGlobals.empty()) {
-      Instruction *InsertPt = getPostAllocaInsertPoint(F);
-      IRBuilder<> B(InsertPt);
+      Instruction *PostAllocaPt = getPostAllocaInsertPoint(F);
       DenseMap<GlobalVariable *, Value *> LocalGotPtr;
       for (GlobalVariable *GV : UsedGlobals) {
         GlobalVariable *Slot = GetOrCreateGotSlot(GV);
+        Instruction *InsertPt =
+            findGotInsertPoint(F, GV, DT, LI, PostAllocaPt);
+        IRBuilder<> B(InsertPt);
         Value *GotPtr = B.CreateCall(
             LfCFn, {Slot, ConstantInt::get(I64Ty, GotFID)},
             GV->getName() + ".cd");
         LocalGotPtr[GV] = GotPtr;
       }
       for (BasicBlock &BB : F) {
+        if (!DT.isReachableFromEntry(&BB))
+          continue;
         for (Instruction &I : BB) {
           if (isa<DbgInfoIntrinsic>(&I))
             continue;
           // Do not rewrite the lf.c(@__crypdom_got.G) call itself!
           if (auto *CI = dyn_cast<CallInst>(&I);
-              CI && CI->getCalledFunction() == LfCFn)
+              CI && CI->getCalledFunction() == LfCFn &&
+              CI->getArgOperand(0)->getName().starts_with("__crypdom_got."))
             continue;
           for (unsigned Op = 0, E = I.getNumOperands(); Op < E; ++Op) {
             if (auto *GV = dyn_cast<GlobalVariable>(I.getOperand(Op))) {
@@ -440,7 +666,8 @@ PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
       Instruction *Pt = getPostAllocaInsertPoint(F);
       IRBuilder<> B(Pt);
       if (F.arg_size() >= 2 && F.getArg(1)->getType()->isPointerTy() &&
-          !F.getArg(1)->use_empty()) {
+          !F.getArg(1)->use_empty() &&
+          !F.hasParamAttribute(1, "crypdom-raw-param")) {
         FunctionCallee WrapArgv = M.getOrInsertFunction(
             "__crypdom_wrap_argv", PtrTy, I32Ty, PtrTy);
         Argument *Argv = F.getArg(1);
@@ -455,7 +682,8 @@ PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
           U->set(CdArgv);
       }
       if (F.arg_size() >= 3 && F.getArg(2)->getType()->isPointerTy() &&
-          !F.getArg(2)->use_empty()) {
+          !F.getArg(2)->use_empty() &&
+          !F.hasParamAttribute(2, "crypdom-raw-param")) {
         FunctionCallee WrapEnvp = M.getOrInsertFunction(
             "__crypdom_wrap_envp", PtrTy, PtrTy);
         Argument *Envp = F.getArg(2);
@@ -611,74 +839,6 @@ PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
         U->set(Res);
     }
 
-    // ------------------------------------------------------------------
-    // Step 4: Lower !crypdom !{formR, fid} Loads and Stores to Intrinsics
-    // ------------------------------------------------------------------
-    SmallVector<Instruction *, 32> ToLower;
-    for (BasicBlock &BB : F) {
-      for (Instruction &I : BB) {
-        if ((isa<LoadInst>(&I) || isa<StoreInst>(&I)) &&
-            I.getMetadata("crypdom")) {
-          ToLower.push_back(&I);
-        }
-      }
-    }
-
-    for (Instruction *I : ToLower) {
-      MDNode *MD = I->getMetadata("crypdom");
-      uint64_t FormR =
-          mdconst::extract<ConstantInt>(MD->getOperand(0))->getZExtValue();
-      uint64_t FID =
-          mdconst::extract<ConstantInt>(MD->getOperand(1))->getZExtValue() & 7U;
-      IRBuilder<> B(I);
-      Value *FidVal = ConstantInt::get(I64Ty, FID);
-
-      if (auto *LI = dyn_cast<LoadInst>(I)) {
-        Value *Ptr = LI->getPointerOperand();
-        Type *ValTy = LI->getType();
-        Value *Res = nullptr;
-        if (FormR != 0) {
-          Res = B.CreateCall(LfCFn, {Ptr, FidVal}, LI->getName());
-          if (ValTy != PtrTy) {
-            if (ValTy->isIntegerTy(64))
-              Res = B.CreatePtrToInt(Res, ValTy);
-            else
-              Res = B.CreateBitCast(Res, ValTy);
-          }
-        } else {
-          Res = B.CreateCall(LfDFn, {Ptr, FidVal}, LI->getName());
-          if (ValTy != I64Ty) {
-            if (ValTy->isPointerTy())
-              Res = B.CreateIntToPtr(Res, ValTy);
-            else
-              Res = B.CreateBitCast(Res, ValTy);
-          }
-        }
-        LI->replaceAllUsesWith(Res);
-        LI->eraseFromParent();
-      } else if (auto *SI = dyn_cast<StoreInst>(I)) {
-        Value *Val = SI->getValueOperand();
-        Value *Ptr = SI->getPointerOperand();
-        if (FormR != 0) {
-          if (Val->getType() != PtrTy) {
-            if (Val->getType()->isIntegerTy(64))
-              Val = B.CreateIntToPtr(Val, PtrTy);
-            else
-              Val = B.CreateBitCast(Val, PtrTy);
-          }
-          B.CreateCall(SfCFn, {Val, Ptr, FidVal});
-        } else {
-          if (Val->getType() != I64Ty) {
-            if (Val->getType()->isPointerTy())
-              Val = B.CreatePtrToInt(Val, I64Ty);
-            else
-              Val = B.CreateBitCast(Val, I64Ty);
-          }
-          B.CreateCall(SfDFn, {Val, Ptr, FidVal});
-        }
-        SI->eraseFromParent();
-      }
-    }
   }
 
   // Emit .crypdom_meta entries for all generated @__crypdom_got.<GV> slots!
@@ -715,5 +875,27 @@ PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
   // Step 5: CrypDomIRVerifier
   verifyCrypDomIR(M);
 
-  return PreservedAnalyses::none();
+  return true;
+}
+
+namespace {
+class RISCVCrypDomLateLowerLegacyPass : public ModulePass {
+public:
+  static char ID;
+  RISCVCrypDomLateLowerLegacyPass() : ModulePass(ID) {}
+  bool runOnModule(Module &M) override { return runCrypDomLateLower(M); }
+  StringRef getPassName() const override { return "RISCV CrypDom Late Lower"; }
+};
+char RISCVCrypDomLateLowerLegacyPass::ID = 0;
+} // namespace
+
+PreservedAnalyses RISCVCrypDomLateLowerPass::run(Module &M,
+                                                 ModuleAnalysisManager &AM) {
+  if (runCrypDomLateLower(M))
+    return PreservedAnalyses::none();
+  return PreservedAnalyses::all();
+}
+
+ModulePass *llvm::createRISCVCrypDomLateLowerPass() {
+  return new RISCVCrypDomLateLowerLegacyPass();
 }

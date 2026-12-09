@@ -2919,6 +2919,27 @@ void CodeGenModule::SetCommonAttributes(GlobalDecl GD, llvm::GlobalValue *GV) {
           if (FD->hasAttr<CrypDomRawAttr>())
             Fn->addFnAttr(llvm::Attribute::NoInline);
         }
+        if (Fn->getName() == "main") {
+          auto isRawMainParam = [](const ParmVarDecl *PVD) {
+            if (!PVD)
+              return false;
+            QualType PT = PVD->getType();
+            if (crypdom::isCrypDomRaw(PT, PVD))
+              return true;
+            if (PT->isPointerType() &&
+                crypdom::hasCrypDomRawType(PT->getPointeeType()))
+              return true;
+            return false;
+          };
+          if (FD->getNumParams() >= 2 && Fn->arg_size() >= 2 &&
+              isRawMainParam(FD->getParamDecl(1)))
+            Fn->addParamAttr(
+                1, llvm::Attribute::get(getLLVMContext(), "crypdom-raw-param"));
+          if (FD->getNumParams() >= 3 && Fn->arg_size() >= 3 &&
+              isRawMainParam(FD->getParamDecl(2)))
+            Fn->addParamAttr(
+                2, llvm::Attribute::get(getLLVMContext(), "crypdom-raw-param"));
+        }
       }
     } else if (const auto *VD = dyn_cast<VarDecl>(D)) {
       if (auto *GVar = dyn_cast<llvm::GlobalVariable>(GV)) {

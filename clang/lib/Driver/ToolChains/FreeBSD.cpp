@@ -343,10 +343,19 @@ void freebsd::Linker::ConstructJob(Compilation &C, const JobAction &JA,
         Args.hasFlag(options::OPT_mcrypdom, options::OPT_mno_crypdom, false)) {
       StringRef FidMode =
           Args.getLastArgValue(options::OPT_mcrypdom_fid_mode_EQ, "role");
-      CmdArgs.push_back("--push-state");
-      CmdArgs.push_back("--whole-archive");
-      CmdArgs.push_back(FidMode == "off" ? "-lcrypdom_fidoff" : "-lcrypdom");
-      CmdArgs.push_back("--pop-state");
+      const char *CrypDomLib =
+          (FidMode == "off") ? "-lcrypdom_fidoff" : "-lcrypdom";
+      // If user explicitly passed -lpthread/-lthr earlier in CmdArgs, insert
+      // -lcrypdom right before it so pthread_create/pthread_join resolve from
+      // libcrypdom on demand without needing --whole-archive.
+      for (auto It = CmdArgs.begin(); It != CmdArgs.end(); ++It) {
+        StringRef S(*It);
+        if (S == "-lpthread" || S == "-lthr") {
+          CmdArgs.insert(It, CrypDomLib);
+          break;
+        }
+      }
+      CmdArgs.push_back(CrypDomLib);
     }
 
     if (Args.hasArg(options::OPT_pthread)) {

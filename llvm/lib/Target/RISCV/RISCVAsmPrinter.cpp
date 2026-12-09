@@ -361,13 +361,6 @@ void RISCVAsmPrinter::emitInstruction(const MachineInstr *MI) {
                                      .addReg(RISCV::X1)
                                      .addReg(RISCV::X6)
                                      .addReg(RISCV::X0));
-    // Clear stale frozen ShadowRegs on caller-saved return registers a0/a1.
-    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_RSTOID)
-                                     .addReg(RISCV::X10)
-                                     .addReg(RISCV::X10));
-    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_RSTOID)
-                                     .addReg(RISCV::X11)
-                                     .addReg(RISCV::X11));
     return;
   }
   case RISCV::PseudoCD_SWITCHS_IND: {
@@ -376,12 +369,6 @@ void RISCVAsmPrinter::emitInstruction(const MachineInstr *MI) {
                                      .addReg(RISCV::X1)
                                      .addReg(TargetReg)
                                      .addReg(RISCV::X0));
-    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_RSTOID)
-                                     .addReg(RISCV::X10)
-                                     .addReg(RISCV::X10));
-    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_RSTOID)
-                                     .addReg(RISCV::X11)
-                                     .addReg(RISCV::X11));
     return;
   }
   case TargetOpcode::STACKMAP:
