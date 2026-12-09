@@ -3115,6 +3115,11 @@ static bool functionsHaveCompatibleAttributes(
   // object, and always returns the same object (which is overwritten on each
   // GetTLI call). Therefore we copy the first result.
   auto CalleeTLI = GetTLI(*Callee);
+  // CrypDom: never inline across the crypdom-raw domain boundary (EN=1 vs EN=0).
+  if (Caller->hasFnAttribute("crypdom-raw") !=
+      Callee->hasFnAttribute("crypdom-raw"))
+    return false;
+
   return (IgnoreTTIInlineCompatible ||
           TTI.areInlineCompatible(Caller, Callee)) &&
          GetTLI(*Caller).areInlineCompatible(CalleeTLI,

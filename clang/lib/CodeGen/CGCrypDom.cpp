@@ -904,6 +904,119 @@ void finalizeCrypDomModule(
     }
   }
 
+  // Also emit .crypdom_meta records for Clang-synthesized globals (e.g.
+  // @__const.<fn>.<var> local array/struct initializers, @.compoundliteral*)
+  // that contain pointers and are not tracked in the AST VarDecl Globals map.
+  const uint8_t PtrFid =
+      (CGM.getCodeGenOpts().CrypDomFidMode == "off") ? 0U : crypdom::FID_DP;
+  const uint8_t FnPtrFid =
+      (CGM.getCodeGenOpts().CrypDomFidMode == "off") ? 0U : crypdom::FID_CP;
+  std::function<void(llvm::GlobalVariable &, llvm::Constant *, uint64_t)>
+      EmitSynthPtrSlots = [&](llvm::GlobalVariable &GV, llvm::Constant *C,
+                              uint64_t BaseOff) {
+        if (!C)
+          return;
+        llvm::Type *CTy = C->getType();
+        if (CTy->isPointerTy()) {
+          if ((BaseOff & 7ULL) != 0)
+            return;
+          llvm::Constant *FieldAddr =
+              BaseOff
+                  ? llvm::ConstantExpr::getGetElementPtr(
+                        I8Ty, &GV, llvm::ConstantInt::get(I64Ty, BaseOff))
+                  : static_cast<llvm::Constant *>(&GV);
+          llvm::Constant *TargetSym = NullPtr;
+          uint8_t TargetKind = 0; // NONE (NULL)
+          if (!C->isNullValue()) {
+            if (const llvm::GlobalValue *TargetGV =
+                    getUnderlyingGlobalValue(C)) {
+              if (isa<llvm::Function>(TargetGV)) {
+                TargetSym = const_cast<llvm::GlobalValue *>(TargetGV);
+                TargetKind = 2; // FUNC
+              } else if (const auto *TGV =
+                             dyn_cast<llvm::GlobalVariable>(TargetGV)) {
+                if (TGV->hasAttribute("crypdom-raw")) {
+                  TargetSym = NullPtr;
+                  TargetKind = 3; // RAW
+                } else {
+                  TargetSym = const_cast<llvm::GlobalVariable *>(TGV);
+                  TargetKind = 1; // OBJ
+                }
+              }
+            } else {
+              TargetSym = NullPtr;
+              TargetKind = 3; // RAW
+            }
+          }
+          const bool IsTLS = GV.isThreadLocal();
+          const uint8_t SlotFid = (TargetKind == 2) ? FnPtrFid : PtrFid;
+          PushRec(FieldAddr, IsTLS ? NullPtr : static_cast<llvm::Constant *>(&GV),
+                  TargetSym, SlotFid, /*FormR=*/1, IsTLS ? 2 : 1, TargetKind, 1);
+          return;
+        }
+        if (auto *CS = dyn_cast<llvm::ConstantStruct>(C)) {
+          const llvm::StructLayout *SL = DL.getStructLayout(CS->getType());
+          for (unsigned I = 0, E = CS->getNumOperands(); I < E; ++I)
+            EmitSynthPtrSlots(GV, CS->getOperand(I),
+                              BaseOff + SL->getElementOffset(I));
+          return;
+        }
+        if (auto *CA = dyn_cast<llvm::ConstantArray>(C)) {
+          llvm::Type *ElemTy = CA->getType()->getElementType();
+          uint64_t ElemSz = DL.getTypeAllocSize(ElemTy);
+          for (unsigned I = 0, E = CA->getNumOperands(); I < E; ++I)
+            EmitSynthPtrSlots(GV, CA->getOperand(I), BaseOff + I * ElemSz);
+          return;
+        }
+        if (isa<llvm::ConstantAggregateZero>(C)) {
+          // Walk aggregate type to find any zero-initialized pointer slots.
+          std::function<void(llvm::Type *, uint64_t)> WalkZero =
+              [&](llvm::Type *T, uint64_t Off) {
+                if (T->isPointerTy()) {
+                  if ((Off & 7ULL) == 0) {
+                    llvm::Constant *FieldAddr =
+                        Off ? llvm::ConstantExpr::getGetElementPtr(
+                                  I8Ty, &GV, llvm::ConstantInt::get(I64Ty, Off))
+                            : static_cast<llvm::Constant *>(&GV);
+                    const bool IsTLS = GV.isThreadLocal();
+                    PushRec(FieldAddr,
+                            IsTLS ? NullPtr : static_cast<llvm::Constant *>(&GV),
+                            NullPtr, PtrFid, /*FormR=*/1, IsTLS ? 2 : 1,
+                            /*TargetKind=NONE*/ 0, 1);
+                  }
+                } else if (auto *ST = dyn_cast<llvm::StructType>(T)) {
+                  const llvm::StructLayout *SL = DL.getStructLayout(ST);
+                  for (unsigned I = 0, E = ST->getNumElements(); I < E; ++I)
+                    WalkZero(ST->getElementType(I), Off + SL->getElementOffset(I));
+                } else if (auto *AT = dyn_cast<llvm::ArrayType>(T)) {
+                  llvm::Type *ET = AT->getElementType();
+                  uint64_t ESz = DL.getTypeAllocSize(ET);
+                  for (uint64_t I = 0, E = AT->getNumElements(); I < E; ++I)
+                    WalkZero(ET, Off + I * ESz);
+                }
+              };
+          WalkZero(CTy, BaseOff);
+        }
+      };
+
+  for (llvm::GlobalVariable &GV : M.globals()) {
+    if (SeenGVs.contains(&GV) || !GV.hasInitializer() ||
+        GV.hasAttribute("crypdom-raw"))
+      continue;
+    llvm::StringRef Sec = GV.getSection();
+    if (Sec == ".crypdom_meta" || Sec == ".crypdom_header" ||
+        Sec == ".crypdom_got" || Sec.starts_with(".init_array") ||
+        Sec.starts_with(".fini_array"))
+      continue;
+    llvm::StringRef Name = GV.getName();
+    if (Name.starts_with("llvm.") || Name.starts_with("__crypdom_"))
+      continue;
+    size_t Before = Records.size();
+    EmitSynthPtrSlots(GV, GV.getInitializer(), 0);
+    if (Records.size() > Before && GV.getAlign().valueOrOne() < llvm::Align(8))
+      GV.setAlignment(llvm::Align(8));
+  }
+
   if (Records.empty())
     return;
 

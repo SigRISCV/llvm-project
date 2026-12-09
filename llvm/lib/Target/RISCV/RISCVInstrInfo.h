@@ -113,6 +113,11 @@ public:
                    bool KillSrc, bool RenamableDest = false,
                    bool RenamableSrc = false) const override;
 
+  void noteClonedVirtualRegister(MachineFunction &MF, Register NewReg,
+                                 Register OldReg) const override;
+  bool canCoalesceVirtualRegisters(const MachineFunction &MF, Register DstReg,
+                                   Register SrcReg) const override;
+
   void storeRegToStackSlot(
       MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI, Register SrcReg,
       bool IsKill, int FrameIndex, const TargetRegisterClass *RC,

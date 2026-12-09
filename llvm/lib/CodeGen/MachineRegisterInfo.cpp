@@ -179,6 +179,9 @@ Register MachineRegisterInfo::cloneVirtualRegister(Register VReg,
   VRegInfo[Reg].first = VRegInfo[VReg].first;
   setType(Reg, getType(VReg));
   noteCloneVirtualRegister(Reg, VReg);
+  if (MF)
+    if (const TargetInstrInfo *TII = MF->getSubtarget().getInstrInfo())
+      TII->noteClonedVirtualRegister(*MF, Reg, VReg);
   return Reg;
 }
 

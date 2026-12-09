@@ -494,6 +494,8 @@ void RISCVPassConfig::addCodeGenPrepare() {
   if (getOptLevel() != CodeGenOptLevel::None)
     addPass(createTypePromotionLegacyPass());
   TargetPassConfig::addCodeGenPrepare();
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createRISCVCrypDomSinkGEPPass());
 }
 
 bool RISCVPassConfig::addInstSelector() {

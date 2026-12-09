@@ -390,6 +390,7 @@ void PHIEliminationImpl::LowerPHINode(MachineBasicBlock &MBB,
     } else {
       const TargetRegisterClass *RC = MF.getRegInfo().getRegClass(DestReg);
       IncomingReg = MF.getRegInfo().createVirtualRegister(RC);
+      TII->noteClonedVirtualRegister(MF, IncomingReg, DestReg);
       if (Entry) {
         EliminateNow = false;
         *Entry = IncomingReg;

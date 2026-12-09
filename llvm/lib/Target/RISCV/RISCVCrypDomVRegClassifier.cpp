@@ -85,7 +85,8 @@ static void collectPointerArgRegs(const MachineFunction &MF,
     if (GPRIdx >= 8)
       break;
     if (Ty->isPointerTy()) {
-      IsPtrArgReg[GPRIdx] = true;
+      if (!Arg.hasAttribute("crypdom-raw-param"))
+        IsPtrArgReg[GPRIdx] = true;
       ++GPRIdx;
     } else if (Ty->isIntegerTy()) {
       unsigned Bits = Ty->getIntegerBitWidth();

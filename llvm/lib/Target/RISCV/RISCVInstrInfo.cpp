@@ -649,6 +649,38 @@ void RISCVInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   llvm_unreachable("Impossible reg-to-reg copy");
 }
 
+void RISCVInstrInfo::noteClonedVirtualRegister(MachineFunction &MF,
+                                               Register NewReg,
+                                               Register OldReg) const {
+  if (!RISCVMachineFunctionInfo::isCrypDomFunction(MF))
+    return;
+  auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
+  if (RVFI->getCrypDomVRegClass(NewReg) !=
+      RISCVMachineFunctionInfo::CrypDomRegClass::Unknown)
+    return;
+  auto C = RVFI->getCrypDomVRegClass(OldReg);
+  if (C == RISCVMachineFunctionInfo::CrypDomRegClass::Unknown &&
+      OldReg.isVirtual())
+    C = classifyCrypDomVRegOnDemand(MF, OldReg);
+  if (C != RISCVMachineFunctionInfo::CrypDomRegClass::Unknown)
+    RVFI->setCrypDomVRegClass(NewReg, C);
+}
+
+bool RISCVInstrInfo::canCoalesceVirtualRegisters(const MachineFunction &MF,
+                                                 Register DstReg,
+                                                 Register SrcReg) const {
+  if (!RISCVMachineFunctionInfo::isCrypDomFunction(MF))
+    return true;
+  const auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
+  auto CD = RVFI->getCrypDomVRegClass(DstReg);
+  auto CS = RVFI->getCrypDomVRegClass(SrcReg);
+  if (CD != RISCVMachineFunctionInfo::CrypDomRegClass::Unknown &&
+      CS != RISCVMachineFunctionInfo::CrypDomRegClass::Unknown &&
+      CD != CS)
+    return false;
+  return true;
+}
+
 void RISCVInstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
                                          MachineBasicBlock::iterator I,
                                          Register SrcReg, bool IsKill, int FI,

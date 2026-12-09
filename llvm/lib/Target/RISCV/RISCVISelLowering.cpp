@@ -9839,6 +9839,27 @@ SDValue RISCVTargetLowering::lowerVASTART(SDValue Op, SelectionDAG &DAG) const {
   // vastart just stores the address of the VarArgsFrameIndex slot into the
   // memory location argument.
   const Value *SV = cast<SrcValueSDNode>(Op.getOperand(2))->getValue();
+  if (Subtarget.hasVendorXCrypDom() && Subtarget.is64Bit() &&
+      RISCVMachineFunctionInfo::isCrypDomFunction(MF)) {
+    uint64_t VaFid = 2; // FID_DP
+    if (const Module *M = MF.getFunction().getParent()) {
+      if (auto *MD = M->getModuleFlag("crypdom-fid-mode"))
+        if (auto *MDS = dyn_cast<MDString>(MD))
+          if (MDS->getString() == "off")
+            VaFid = 0;
+    }
+    MachineMemOperand *MMO = MF.getMachineMemOperand(
+        MachinePointerInfo(SV), MachineMemOperand::MOStore, 8, Align(8));
+    SDVTList VTs = DAG.getVTList(MVT::Other);
+    MVT XLenVT = Subtarget.getXLenVT();
+    SDValue Ops[] = {
+        Op.getOperand(0),
+        DAG.getTargetConstant(Intrinsic::riscv_crypdom_sf_c, DL, XLenVT),
+        FI, Op.getOperand(1),
+        DAG.getTargetConstant(VaFid, DL, XLenVT)};
+    return DAG.getMemIntrinsicNode(ISD::INTRINSIC_VOID, DL, VTs, Ops, MVT::i64,
+                                   MMO);
+  }
   return DAG.getStore(Op.getOperand(0), DL, FI, Op.getOperand(1),
                       MachinePointerInfo(SV));
 }
@@ -23476,8 +23497,47 @@ SDValue RISCVTargetLowering::LowerFormalArguments(
       ArgValue = unpackF64OnRV32DSoftABI(DAG, Chain, VA, ArgLocs[++i], DL);
     } else if (VA.isRegLoc())
       ArgValue = unpackFromRegLoc(DAG, Chain, VA, DL, Ins[InsIdx], *this);
-    else
-      ArgValue = unpackFromMemLoc(DAG, Chain, VA, DL);
+    else {
+      bool UseCrypDomPtrLoad = false;
+      uint64_t ArgFid = 3; // FID_SPILL
+      if (Subtarget.hasVendorXCrypDom() && Subtarget.is64Bit() &&
+          VA.getLocVT() == MVT::i64 && VA.getLocInfo() == CCValAssign::Full &&
+          RISCVMachineFunctionInfo::isCrypDomFunction(MF)) {
+        const Function &Fn = MF.getFunction();
+        unsigned OrigIdx = Ins[InsIdx].OrigArgIndex;
+        if (OrigIdx < Fn.arg_size() &&
+            Fn.getArg(OrigIdx)->getType()->isPointerTy() &&
+            !Fn.hasParamAttribute(OrigIdx, "crypdom-raw-param")) {
+          UseCrypDomPtrLoad = true;
+          if (const Module *M = Fn.getParent()) {
+            if (auto *MD = M->getModuleFlag("crypdom-fid-mode"))
+              if (auto *MDS = dyn_cast<MDString>(MD))
+                if (MDS->getString() == "off")
+                  ArgFid = 0;
+          }
+        }
+      }
+      if (UseCrypDomPtrLoad) {
+        int FI = MF.getFrameInfo().CreateFixedObject(8, VA.getLocMemOffset(),
+                                       /*IsImmutable=*/true);
+        SDValue FIN = DAG.getFrameIndex(FI, PtrVT);
+        MachineMemOperand *MMO = MF.getMachineMemOperand(
+            MachinePointerInfo::getFixedStack(MF, FI),
+            MachineMemOperand::MOLoad | MachineMemOperand::MOInvariant |
+                MachineMemOperand::MODereferenceable,
+            8, Align(8));
+        SDVTList VTs = DAG.getVTList({MVT::i64, MVT::Other});
+        SDValue Ops[] = {
+            Chain,
+            DAG.getTargetConstant(Intrinsic::riscv_crypdom_lf_c, DL, XLenVT),
+            FIN,
+            DAG.getTargetConstant(ArgFid, DL, XLenVT)};
+        ArgValue = DAG.getMemIntrinsicNode(ISD::INTRINSIC_W_CHAIN, DL, VTs, Ops,
+                                           MVT::i64, MMO);
+      } else {
+        ArgValue = unpackFromMemLoc(DAG, Chain, VA, DL);
+      }
+    }
 
     if (VA.getLocInfo() == CCValAssign::Indirect) {
       // If the original argument was split and passed by reference (e.g. i128
@@ -23521,7 +23581,11 @@ SDValue RISCVTargetLowering::LowerFormalArguments(
 
     // Size of the vararg save area. For now, the varargs save area is either
     // zero or large enough to hold a0-a7.
-    int VarArgsSaveSize = XLenInBytes * (ArgRegs.size() - Idx);
+    int VarArgsSaveSize =
+        (Subtarget.hasVendorXCrypDom() && Subtarget.is64Bit() &&
+         RISCVMachineFunctionInfo::isCrypDomFunction(MF))
+            ? 0
+            : XLenInBytes * (ArgRegs.size() - Idx);
     int FI;
 
     // If all registers are allocated, then all varargs must be passed on the
@@ -23667,23 +23731,11 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
   if (MF.getTarget().Options.EmitCallGraphSection && CB && CB->isIndirectCall())
     CSInfo = MachineFunction::CallSiteInfo(*CB);
 
-  // Analyze the operands of the call, assigning locations to each operand.
-  SmallVector<CCValAssign, 16> ArgLocs;
-  CCState ArgCCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
-
-  if (CallConv == CallingConv::GHC) {
-    if (Subtarget.hasStdExtE())
-      reportFatalUsageError("GHC calling convention is not supported on RVE!");
-    ArgCCInfo.AnalyzeCallOperands(Outs, CC_RISCV_GHC);
-  } else
-    analyzeOutputArgs(MF, ArgCCInfo, Outs, /*IsRet=*/false, &CLI,
-                      CallConv == CallingConv::Fast ? CC_RISCV_FastCC
-                                                    : CC_RISCV);
-
   // CrypDom: detect calls from a protected CrypDom function to an external/
   // __raw function or compiler libcall; these must use SWITCHS and cannot
   // be tail-called (hardware restores CDCSR.EN=1 when returning to CD_EXIT_PC).
   bool IsCrypDomRawCall = false;
+  bool IsCrypDomCaller = false;
   if (Subtarget.hasVendorXCrypDom() && Subtarget.is64Bit()) {
     const Function &CallerFn = MF.getFunction();
     const Module *M = CallerFn.getParent();
@@ -23694,6 +23746,7 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
           ModCrypDom = !CI->isZero();
     }
     if (ModCrypDom && !CallerFn.hasFnAttribute("crypdom-raw")) {
+      IsCrypDomCaller = true;
       if (CLI.CB && CLI.CB->hasFnAttr("crypdom-raw-call")) {
         IsCrypDomRawCall = true;
       } else if (auto *GA = dyn_cast<GlobalAddressSDNode>(Callee)) {
@@ -23706,8 +23759,48 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
       }
     }
   }
-  if (IsCrypDomRawCall)
+  bool IsCrypDomVarArgCall = IsCrypDomCaller && !IsCrypDomRawCall && IsVarArg;
+  if (IsCrypDomRawCall || IsCrypDomVarArgCall)
     IsTailCall = false;
+
+  // Analyze the operands of the call, assigning locations to each operand.
+  SmallVector<CCValAssign, 16> ArgLocs;
+  CCState ArgCCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
+
+  unsigned CrypDomFirstVarArgGPR = 8;
+  ArrayRef<MCPhysReg> CrypDomArgGPRs = RISCV::getArgGPRs(Subtarget.getTargetABI());
+  if (CallConv == CallingConv::GHC) {
+    if (Subtarget.hasStdExtE())
+      reportFatalUsageError("GHC calling convention is not supported on RVE!");
+    ArgCCInfo.AnalyzeCallOperands(Outs, CC_RISCV_GHC);
+  } else if (IsCrypDomVarArgCall) {
+    // CrypDom variadic ABI (CHERI-style + register mirror): fixed args use
+    // standard a0-a7/fa0-fa7; all variadic (...) args are passed on the caller
+    // stack (CD_SF_C for pointers, SD/FSD for scalars) AND the first
+    // (8 - FirstVarArgGPR) variadic args are also mirrored into unused a_k..a7
+    // so fixed-arg functions invoked via variadic fnptrs (e.g. GCC insn_gen_fn)
+    // still receive live ShadowRegs in a0..a7.
+    RISCVCCAssignFn *Fn =
+        CallConv == CallingConv::Fast ? CC_RISCV_FastCC : CC_RISCV;
+    bool AllocatedVarArgRegs = false;
+    for (const auto &[Idx, Out] : enumerate(Outs)) {
+      MVT ArgVT = Out.VT;
+      ISD::ArgFlagsTy ArgFlags = Out.Flags;
+      if (Out.Flags.isVarArg() && !AllocatedVarArgRegs) {
+        AllocatedVarArgRegs = true;
+        CrypDomFirstVarArgGPR = ArgCCInfo.getFirstUnallocated(CrypDomArgGPRs);
+        for (MCPhysReg R : CrypDomArgGPRs)
+          ArgCCInfo.AllocateReg(R);
+      }
+      if (Fn(Idx, ArgVT, ArgVT, CCValAssign::Full, ArgFlags, ArgCCInfo,
+             /*IsRet=*/false, Out.OrigTy)) {
+        llvm_unreachable("Unhandled CrypDom vararg output type");
+      }
+    }
+  } else
+    analyzeOutputArgs(MF, ArgCCInfo, Outs, /*IsRet=*/false, &CLI,
+                      CallConv == CallingConv::Fast ? CC_RISCV_FastCC
+                                                    : CC_RISCV);
 
   // Check if it's really possible to do a tail call.
   if (IsTailCall)
@@ -23867,10 +23960,66 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
           DAG.getNode(ISD::ADD, DL, PtrVT, StackPtr,
                       DAG.getIntPtrConstant(VA.getLocMemOffset(), DL));
 
-      // Emit the store.
-      MemOpChains.push_back(
-          DAG.getStore(Chain, DL, ArgValue, Address,
-                       MachinePointerInfo::getStack(MF, VA.getLocMemOffset())));
+      // Emit the store (encrypt fixed stack-passed pointer args between
+      // CrypDom functions with CD_SF_C so ShadowReg (V, OID) survives the stack).
+      bool UseCrypDomPtrStore = false;
+      uint64_t ArgFid = 3; // FID_SPILL
+      if (!IsCrypDomRawCall && Subtarget.hasVendorXCrypDom() &&
+          Subtarget.is64Bit() && VA.getLocVT() == MVT::i64 &&
+          VA.getLocInfo() == CCValAssign::Full &&
+          RISCVMachineFunctionInfo::isCrypDomFunction(MF) && CLI.CB) {
+        unsigned OrigIdx = Outs[OutIdx].OrigArgIndex;
+        bool IsVarArgSlot = Outs[OutIdx].Flags.isVarArg();
+        const FunctionType *FTy = CLI.CB->getFunctionType();
+        bool IsPtrArg = false;
+        if (OrigIdx < FTy->getNumParams())
+          IsPtrArg = FTy->getParamType(OrigIdx)->isPointerTy();
+        else if (OrigIdx < CLI.CB->arg_size())
+          IsPtrArg = CLI.CB->getArgOperand(OrigIdx)->getType()->isPointerTy();
+        if (IsPtrArg) {
+          bool RawParam = false;
+          if (!IsVarArgSlot) {
+            if (const Function *CalleeFn = CLI.CB->getCalledFunction())
+              RawParam = CalleeFn->hasParamAttribute(OrigIdx, "crypdom-raw-param");
+          }
+          if (!RawParam) {
+            UseCrypDomPtrStore = true;
+            ArgFid = IsVarArgSlot ? 2 : 3; // FID_DP for varargs, FID_SP for fixed stack args
+            if (const Module *M = MF.getFunction().getParent()) {
+              if (auto *MD = M->getModuleFlag("crypdom-fid-mode"))
+                if (auto *MDS = dyn_cast<MDString>(MD))
+                  if (MDS->getString() == "off")
+                    ArgFid = 0;
+            }
+          }
+        }
+      }
+      if (UseCrypDomPtrStore) {
+        MachineMemOperand *MMO = MF.getMachineMemOperand(
+            MachinePointerInfo::getStack(MF, VA.getLocMemOffset()),
+            MachineMemOperand::MOStore, 8, Align(8));
+        SDVTList VTs = DAG.getVTList(MVT::Other);
+        SDValue Ops[] = {
+            Chain,
+            DAG.getTargetConstant(Intrinsic::riscv_crypdom_sf_c, DL, XLenVT),
+            ArgValue, Address,
+            DAG.getTargetConstant(ArgFid, DL, XLenVT)};
+        MemOpChains.push_back(DAG.getMemIntrinsicNode(
+            ISD::INTRINSIC_VOID, DL, VTs, Ops, MVT::i64, MMO));
+      } else {
+        MemOpChains.push_back(DAG.getStore(
+            Chain, DL, ArgValue, Address,
+            MachinePointerInfo::getStack(MF, VA.getLocMemOffset())));
+      }
+      if (IsCrypDomVarArgCall && Outs[OutIdx].Flags.isVarArg() &&
+          CrypDomFirstVarArgGPR < CrypDomArgGPRs.size()) {
+        SDValue MirrorVal = ArgValue;
+        if (MirrorVal.getValueType() == MVT::f64 && XLenVT == MVT::i64)
+          MirrorVal = DAG.getBitcast(MVT::i64, MirrorVal);
+        if (MirrorVal.getValueType() == XLenVT)
+          RegsToPass.emplace_back(CrypDomArgGPRs[CrypDomFirstVarArgGPR++],
+                                  MirrorVal);
+      }
     }
   }
 

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ABIInfoImpl.h"
+#include "clang/AST/CrypDomUtils.h"
 #include "TargetInfo.h"
 #include "llvm/IR/IntrinsicsRISCV.h"
 #include "llvm/TargetParser/RISCVTargetParser.h"
@@ -613,6 +614,52 @@ ABIArgInfo RISCVABIInfo::classifyArgumentType(QualType Ty, bool IsFixed,
   // convention empty structs/unions are required to be sized types in C++.
   if (isEmptyRecord(getContext(), Ty, true) && Size == 0)
     return ABIArgInfo::getIgnore();
+
+  // CrypDom: user aggregates (<= 2*XLen) containing protected pointers or
+  // __rand fields must not be coerced to plain integers ([2 x i64]/i64/i128),
+  // which would bypass sf.c/lf.c encryption. Pass/return them indirectly
+  // (like > 2*XLen aggregates), while keeping system-header structs unchanged.
+  if (getContext().getLangOpts().CrypDom && Size <= 2 * XLen &&
+      Ty->isRecordType()) {
+    auto needsIndirect = [&](auto &&Self, QualType QT) -> bool {
+      QT = QT.getCanonicalType();
+      if (const auto *RT = QT->getAs<RecordType>()) {
+        const RecordDecl *RD = RT->getDecl();
+        if (!RD || RD->hasAttr<CrypDomRawAttr>())
+          return false;
+        SourceLocation Loc = RD->getLocation();
+        if (Loc.isValid() &&
+            getContext().getSourceManager().isInSystemHeader(Loc))
+          return false;
+        for (const FieldDecl *FD : RD->fields()) {
+          QualType FT = FD->getType();
+          if (crypdom::isProtectedPointer(FT, FD) ||
+              crypdom::isProtectedData(
+                  getContext(), FT, FD, (CGT.getCodeGenOpts().CrypDomProtectData == "all-64bit")))
+            return true;
+          if (Self(Self, FT))
+            return true;
+        }
+        return false;
+      }
+      if (const auto *CAT = getContext().getAsConstantArrayType(QT)) {
+        QualType ET = CAT->getElementType();
+        if (crypdom::isProtectedPointer(ET) ||
+            crypdom::isProtectedData(
+                getContext(), ET, nullptr, (CGT.getCodeGenOpts().CrypDomProtectData == "all-64bit")))
+          return true;
+        return Self(Self, ET);
+      }
+      return false;
+    };
+    if (needsIndirect(needsIndirect, Ty)) {
+      if (ArgGPRsLeft)
+        ArgGPRsLeft -= 1;
+      return getNaturalAlignIndirect(
+          Ty, /*AddrSpace=*/getDataLayout().getAllocaAddrSpace(),
+          /*ByVal=*/false);
+    }
+  }
 
   // Pass floating point values via FPRs if possible.
   if (IsFixed && Ty->isFloatingType() && !Ty->isComplexType() &&

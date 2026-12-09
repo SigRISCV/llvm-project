@@ -12,6 +12,7 @@
 namespace llvm {
 
 class ModulePass;
+class FunctionPass;
 
 /// Early pass (PipelineStart): lowers !crypdom load/store metadata into
 /// first-class ArgMemOnly intrinsics so mid-end optimizations preserve exact
@@ -34,6 +35,7 @@ public:
 /// Legacy wrapper (CodeGen addIRPasses) used at -O0 / direct llc when
 /// OptimizerLastEPCallback did not run.
 ModulePass *createRISCVCrypDomLateLowerPass();
+FunctionPass *createRISCVCrypDomSinkGEPPass();
 
 } // namespace llvm
 

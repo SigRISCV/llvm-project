@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ABIInfoImpl.h"
+#include "CGCrypDom.h"
 
 using namespace clang;
 using namespace clang::CodeGen;
@@ -167,7 +168,19 @@ CodeGen::emitVoidPtrDirectVAArg(CodeGenFunction &CGF, Address VAListAddr,
   if (VAListAddr.getElementType() != CGF.Int8PtrTy)
     VAListAddr = VAListAddr.withElementType(CGF.Int8PtrTy);
 
-  llvm::Value *Ptr = CGF.Builder.CreateLoad(VAListAddr, "argp.cur");
+  llvm::LoadInst *PtrLoad = CGF.Builder.CreateLoad(VAListAddr, "argp.cur");
+  bool IsCrypDomVA = CGF.getLangOpts().CrypDom && CGF.CurFn &&
+                     !CGF.CurFn->hasFnAttribute("crypdom-raw");
+  uint32_t VaFid = (CGF.CGM.getCodeGenOpts().CrypDomFidMode == "off") ? 0U : 2U;
+  if (IsCrypDomVA) {
+    llvm::LLVMContext &Ctx = CGF.getLLVMContext();
+    llvm::Type *I32Ty = llvm::Type::getInt32Ty(Ctx);
+    llvm::Metadata *Ops[2] = {
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32Ty, 1)),
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32Ty, VaFid))};
+    PtrLoad->setMetadata("crypdom", llvm::MDNode::get(Ctx, Ops));
+  }
+  llvm::Value *Ptr = PtrLoad;
 
   // If the CC aligns values higher than the slot size, do so if needed.
   Address Addr = Address::invalid();
@@ -182,7 +195,16 @@ CodeGen::emitVoidPtrDirectVAArg(CodeGenFunction &CGF, Address VAListAddr,
   CharUnits FullDirectSize = DirectSize.alignTo(SlotSize);
   Address NextPtr =
       CGF.Builder.CreateConstInBoundsByteGEP(Addr, FullDirectSize, "argp.next");
-  CGF.Builder.CreateStore(NextPtr.emitRawPointer(CGF), VAListAddr);
+  llvm::StoreInst *NextSt =
+      CGF.Builder.CreateStore(NextPtr.emitRawPointer(CGF), VAListAddr);
+  if (IsCrypDomVA) {
+    llvm::LLVMContext &Ctx = CGF.getLLVMContext();
+    llvm::Type *I32Ty = llvm::Type::getInt32Ty(Ctx);
+    llvm::Metadata *Ops[2] = {
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32Ty, 1)),
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32Ty, VaFid))};
+    NextSt->setMetadata("crypdom", llvm::MDNode::get(Ctx, Ops));
+  }
 
   // If the argument is smaller than a slot, and this is a big-endian
   // target, the argument will be right-adjusted in its slot.
@@ -222,7 +244,19 @@ RValue CodeGen::emitVoidPtrVAArg(CodeGenFunction &CGF, Address VAListAddr,
                                         AllowHigherAlign, ForceRightAdjust);
 
   if (IsIndirect) {
-    Addr = Address(CGF.Builder.CreateLoad(Addr), ElementTy, ValueInfo.Align);
+    llvm::LoadInst *IndLoad = CGF.Builder.CreateLoad(Addr);
+    if (CGF.getLangOpts().CrypDom && CGF.CurFn &&
+        !CGF.CurFn->hasFnAttribute("crypdom-raw")) {
+      uint32_t VaFid =
+          (CGF.CGM.getCodeGenOpts().CrypDomFidMode == "off") ? 0U : 2U;
+      llvm::LLVMContext &Ctx = CGF.getLLVMContext();
+      llvm::Type *I32Ty = llvm::Type::getInt32Ty(Ctx);
+      llvm::Metadata *Ops[2] = {
+          llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32Ty, 1)),
+          llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32Ty, VaFid))};
+      IndLoad->setMetadata("crypdom", llvm::MDNode::get(Ctx, Ops));
+    }
+    Addr = Address(IndLoad, ElementTy, ValueInfo.Align);
   }
 
   return CGF.EmitLoadOfAnyValue(CGF.MakeAddrLValue(Addr, ValueTy), Slot);

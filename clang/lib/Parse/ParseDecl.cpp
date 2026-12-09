@@ -2167,8 +2167,19 @@ Parser::DeclGroupPtrTy Parser::ParseDeclGroup(ParsingDeclSpec &DS,
   // appropriate function scope after the function Decl has been constructed.
   // These will be parsed in ParseFunctionDefinition or ParseLexedAttrList.
   LateParsedAttrList LateParsedAttrs(true);
+  bool SkipKNRLeadingParamAttrs = false;
   if (D.isFunctionDeclarator()) {
-    MaybeParseGNUAttributes(D, &LateParsedAttrs);
+    if (!getLangOpts().CPlusPlus &&
+        D.getFunctionTypeInfo().isKNRPrototype() &&
+        Tok.is(tok::kw___attribute)) {
+      RevertingTentativeParsingAction PA(*this);
+      ParsedAttributes ProbeAttrs(AttrFactory);
+      ParseGNUAttributes(ProbeAttrs);
+      if (isDeclarationSpecifier(ImplicitTypenameContext::No))
+        SkipKNRLeadingParamAttrs = true;
+    }
+    if (!SkipKNRLeadingParamAttrs)
+      MaybeParseGNUAttributes(D, &LateParsedAttrs);
 
     // The _Noreturn keyword can't appear here, unlike the GNU noreturn
     // attribute. If we find the keyword here, tell the user to put it
@@ -2211,7 +2222,7 @@ Parser::DeclGroupPtrTy Parser::ParseDeclGroup(ParsingDeclSpec &DS,
     // Look at the next token to make sure that this isn't a function
     // declaration.  We have to check this because __attribute__ might be the
     // start of a function definition in GCC-extended K&R C.
-    if (!isDeclarationAfterDeclarator()) {
+    if (SkipKNRLeadingParamAttrs || !isDeclarationAfterDeclarator()) {
 
       // Function definitions are only allowed at file scope and in C++ classes.
       // The C++ inline method definition case is handled elsewhere, so we only

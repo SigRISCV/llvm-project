@@ -528,8 +528,20 @@ bool RISCVRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 
   int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
   Register FrameReg;
-  StackOffset Offset =
-      getFrameLowering(MF)->getFrameIndexReference(MF, FrameIndex, FrameReg);
+  StackOffset Offset;
+  const auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
+  const RISCVFrameLowering *TFI = getFrameLowering(MF);
+  if (MF.getFrameInfo().isFixedObjectIndex(FrameIndex) &&
+      MF.getFrameInfo().getObjectOffset(FrameIndex) >= 0 &&
+      RVFI->hasCrypDomFrameOid()) {
+    // Incoming stack-passed pointer args were encrypted under caller's sp OID.
+    // SavedSPReg (s0/s1/s2) holds caller's (sp_entry, V_caller, OID_caller).
+    FrameReg = TFI->hasBP(MF) ? RISCV::X18
+                              : (TFI->hasFP(MF) ? RISCV::X9 : RISCV::X8);
+    Offset = StackOffset::getFixed(MF.getFrameInfo().getObjectOffset(FrameIndex));
+  } else {
+    Offset = TFI->getFrameIndexReference(MF, FrameIndex, FrameReg);
+  }
   bool IsRVVSpill = RISCV::isRVVSpill(MI);
   if (!IsRVVSpill)
     Offset += StackOffset::getFixed(MI.getOperand(FIOperandNum + 1).getImm());

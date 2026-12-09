@@ -1212,6 +1212,20 @@ public:
   /// can be passed elsewhere. The \p Flags is used to set appropriate machine
   /// flags on the spill instruction e.g. FrameDestroy flag on a callee saved
   /// register reload instruction, part of epilogue, during the frame lowering.
+  /// Target hook invoked whenever MachineRegisterInfo::cloneVirtualRegister
+  /// creates NewReg as a split/spill/remat clone of OldReg.
+  virtual void noteClonedVirtualRegister(MachineFunction &MF, Register NewReg,
+                                         Register OldReg) const {}
+
+  /// Target hook to prevent RegisterCoalescer from merging two virtual
+  /// registers that belong to incompatible target-specific register metadata
+  /// classes (e.g. CrypDom DomPtr vs PlainData/RandData).
+  virtual bool canCoalesceVirtualRegisters(const MachineFunction &MF,
+                                           Register DstReg,
+                                           Register SrcReg) const {
+    return true;
+  }
+
   virtual void loadRegFromStackSlot(
       MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register DestReg,
       int FrameIndex, const TargetRegisterClass *RC, Register VReg,

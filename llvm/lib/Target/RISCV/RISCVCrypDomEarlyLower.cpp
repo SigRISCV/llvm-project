@@ -78,6 +78,8 @@ bool shouldIndirectGlobal(const GlobalVariable *GV) {
   if (GV->hasAppendingLinkage())
     return false;
   StringRef Name = GV->getName();
+  if (Name == "__crypdom_environ")
+    return true;
   if (Name.starts_with("__crypdom_") || Name.starts_with("llvm."))
     return false;
   StringRef Sec = GV->getSection();
@@ -91,7 +93,12 @@ bool isLibCrypDomName(StringRef Name) {
   return Name == "qsort" || Name == "bsearch" || Name == "getopt" ||
          Name == "getopt_long" || Name == "pthread_create" ||
          Name == "pthread_join" || Name == "__crypdom_wrap_argv" ||
-         Name == "__crypdom_wrap_envp";
+         Name == "__crypdom_wrap_envp" || Name == "__crypdom_vfprintf" ||
+         Name == "__crypdom_vprintf" || Name == "__crypdom_vsprintf" ||
+         Name == "__crypdom_vsnprintf" || Name == "__crypdom_strtol" ||
+         Name == "__crypdom_strtoul" || Name == "__crypdom_strtoll" ||
+         Name == "__crypdom_strtoull" || Name == "__crypdom_strtod" ||
+         Name == "__crypdom_strtof";
 }
 
 bool isHeapAllocatorName(StringRef Name) {
@@ -546,9 +553,22 @@ bool globalNeedsGotInFunction(GlobalVariable *GV, Function &F,
           if (Callee && !Callee->isDeclaration() &&
               !typeContainsPointer(GV->getValueType()) &&
               U.getOperandNo() < CB->arg_size() &&
-              U.getOperandNo() < Callee->arg_size() &&
-              argOnlyPlainDataUses(Callee->getArg(U.getOperandNo()))) {
-            continue;
+              U.getOperandNo() < Callee->arg_size()) {
+            unsigned ArgIdx = U.getOperandNo();
+            unsigned GPRsBefore = 0;
+            for (unsigned K = 0; K < ArgIdx; ++K) {
+              Type *ATy = Callee->getArg(K)->getType();
+              if (ATy->isFloatingPointTy())
+                continue;
+              if (ATy->isIntegerTy() && ATy->getIntegerBitWidth() > 64)
+                GPRsBefore += 2;
+              else
+                GPRsBefore += 1;
+            }
+            if (GPRsBefore < 8 && argOnlyPlainDataUses(Callee->getArg(ArgIdx))) {
+              Callee->addParamAttr(ArgIdx, Attribute::get(Callee->getContext(), "crypdom-raw-param"));
+              continue;
+            }
           }
           return true;
         } else {
@@ -594,9 +614,24 @@ bool globalNeedsGotInFunction(GlobalVariable *GV, Function &F,
         if (Callee && !Callee->isDeclaration() &&
             !typeContainsPointer(GV->getValueType()) &&
             U.getOperandNo() < CB->arg_size() &&
-            U.getOperandNo() < Callee->arg_size() &&
-            argOnlyPlainDataUses(Callee->getArg(U.getOperandNo()))) {
-          continue;
+            U.getOperandNo() < Callee->arg_size()) {
+          // Only bypass .crypdom_got for register-passed args (<= 8 GPRs) so
+          // stack-passed pointer args keep uniform CD_SF_C/CD_LF_C ABI.
+          unsigned ArgIdx = U.getOperandNo();
+          unsigned GPRsBefore = 0;
+          for (unsigned K = 0; K < ArgIdx; ++K) {
+            Type *ATy = Callee->getArg(K)->getType();
+            if (ATy->isFloatingPointTy())
+              continue;
+            if (ATy->isIntegerTy() && ATy->getIntegerBitWidth() > 64)
+              GPRsBefore += 2;
+            else
+              GPRsBefore += 1;
+          }
+          if (GPRsBefore < 8 && argOnlyPlainDataUses(Callee->getArg(ArgIdx))) {
+            Callee->addParamAttr(ArgIdx, Attribute::get(Callee->getContext(), "crypdom-raw-param"));
+            continue;
+          }
         }
         return true;
       } else {
@@ -662,21 +697,11 @@ Instruction *findGotInsertPoint(Function &F, GlobalVariable *GV,
     }
   }
 
-  // Within DomBB, insert right before the earliest direct use (respecting
-  // entry-block allocas), or right before the terminator if no direct use is
-  // in DomBB.
-  if (DomBB == &F.getEntryBlock()) {
-    bool PastAllocas = false;
-    for (Instruction &I : *DomBB) {
-      if (&I == PostAllocaPt)
-        PastAllocas = true;
-      if (PastAllocas && DirectUsersInAnyBB.count(&I))
-        return &I;
-    }
-    return DomBB->getTerminator();
-  }
+  // Within DomBB, insert right before the earliest direct use (never skipping
+  // a use before PostAllocaPt in EntryBlock, which would break dominance), or
+  // right before the terminator if no direct use is in DomBB.
   for (Instruction &I : *DomBB) {
-    if (isa<PHINode>(&I))
+    if (isa<PHINode>(&I) || isa<AllocaInst>(&I))
       continue;
     if (DirectUsersInAnyBB.count(&I))
       return &I;
@@ -716,12 +741,96 @@ static bool runCrypDomLateLower(Module &M) {
 
   Function *LfCFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_lf_c);
+  Function *SfCFn =
+      Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_sf_c);
   Function *SetOidFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_setoid);
   Function *RstOidFn =
       Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_rstoid);
 
   uint64_t GotFID = (getCrypDomFidMode(M) == "off") ? 0ULL : kFID_GP;
+  uint64_t DataPtrFID = (getCrypDomFidMode(M) == "off") ? 0ULL : 2ULL;
+
+  // Step -2: Redirect undefined `extern char **environ` uses inside CrypDom
+  // functions to libcrypdom's CrypDom-wrapped `__crypdom_environ` global so
+  // POSIX apps (e.g. 400.perlbench) can read/write `environ` via lf.c/sf.c
+  // without corrupting libc's plaintext `environ`.
+  if (GlobalVariable *EnvGV = M.getGlobalVariable("environ");
+      EnvGV && EnvGV->isDeclaration() && !EnvGV->hasAttribute("crypdom-raw")) {
+    GlobalVariable *CdEnvGV = M.getGlobalVariable("__crypdom_environ");
+    if (!CdEnvGV) {
+      CdEnvGV = new GlobalVariable(M, PtrTy, /*isConstant=*/false,
+                                   GlobalValue::ExternalLinkage, nullptr,
+                                   "__crypdom_environ");
+      CdEnvGV->setAlignment(Align(8));
+    }
+    SmallVector<Use *, 16> EnvUses;
+    for (Use &U : EnvGV->uses()) {
+      if (auto *I = dyn_cast<Instruction>(U.getUser())) {
+        if (!isRawFunction(*I->getFunction()))
+          EnvUses.push_back(&U);
+      }
+    }
+    for (Use *U : EnvUses)
+      U->set(CdEnvGV);
+  }
+
+  // Step -1.5: Redirect direct calls from CrypDom functions to vfprintf /
+  // vprintf / vsprintf / vsnprintf to libcrypdom __crypdom_v*printf wrappers
+  // so libc internal calls (made with CDCSR.EN==0) never hit CrypDom code.
+  for (const char *VName : {"vfprintf", "vprintf", "vsprintf", "vsnprintf"}) {
+    if (Function *OrigFn = M.getFunction(VName); OrigFn && OrigFn->isDeclaration()) {
+      std::string WrapName = std::string("__crypdom_") + VName;
+      FunctionCallee WrapCallee = M.getOrInsertFunction(WrapName, OrigFn->getFunctionType());
+      SmallVector<CallBase *, 8> ToRedir;
+      for (User *U : OrigFn->users()) {
+        if (auto *CB = dyn_cast<CallBase>(U)) {
+          if (CB->getCalledFunction() == OrigFn && !isRawFunction(*CB->getFunction()))
+            ToRedir.push_back(CB);
+        }
+      }
+      for (CallBase *CB : ToRedir) {
+        CB->setCalledFunction(WrapCallee);
+        CB->removeFnAttr("crypdom-raw-call");
+      }
+    }
+  }
+
+  // Also redirect CrypDom calls to strtol/strtoul/strtoll/strtoull/strtod/strtof
+  // (when endptr != NULL) to libcrypdom __crypdom_strto* wrappers so *endptr
+  // is stored via sf.c with nptr's OID instead of raw libc plaintext.
+  for (const char *SName :
+       {"strtol", "strtoul", "strtoll", "strtoull", "strtod", "strtof"}) {
+    if (Function *OrigFn = M.getFunction(SName); OrigFn && OrigFn->isDeclaration()) {
+      std::string WrapName = std::string("__crypdom_") + SName;
+      SmallVector<CallBase *, 8> ToRedir;
+      for (User *U : OrigFn->users()) {
+        if (auto *CB = dyn_cast<CallBase>(U)) {
+          if (CB->getCalledFunction() != OrigFn)
+            continue;
+          Function *Caller = CB->getFunction();
+          if (isRawFunction(*Caller) || Caller->getName().starts_with("__crypdom_strto"))
+            continue;
+          if (CB->arg_size() >= 2 && !isa<ConstantPointerNull>(CB->getArgOperand(1)))
+            ToRedir.push_back(CB);
+        }
+      }
+      if (!ToRedir.empty()) {
+        FunctionType *WrapTy = OrigFn->getFunctionType();
+        if (WrapTy->isVarArg()) {
+          SmallVector<Type *, 3> PTys;
+          for (Value *Arg : ToRedir[0]->args())
+            PTys.push_back(Arg->getType());
+          WrapTy = FunctionType::get(WrapTy->getReturnType(), PTys, false);
+        }
+        FunctionCallee WrapCallee = M.getOrInsertFunction(WrapName, WrapTy);
+        for (CallBase *CB : ToRedir) {
+          CB->setCalledFunction(WrapCallee);
+          CB->removeFnAttr("crypdom-raw-call");
+        }
+      }
+    }
+  }
 
   // Step -1: Mark any mid-end synthesized libc/libm declarations (e.g. bcmp,
   // puts, fwrite, memcmp, memcpy, memset created by SimplifyLibCalls or
@@ -736,6 +845,306 @@ static bool runCrypDomLateLower(Module &M) {
     LibFunc LF;
     if (TLI.getLibFunc(F, LF))
       F.addFnAttr("crypdom-raw");
+  }
+
+  // Step -0.5: Synthesize CrypDom-to-Raw thunks for address-taken external
+  // `crypdom-raw` functions (e.g., `free`, `malloc`, `strcmp` passed as
+  // callbacks to `obstack_init` or `htab_create`, or stored in function tables).
+  // Calling a raw libc function indirectly via `jalr` without `switchs` leaves
+  // CDCSR.EN==1 inside raw code, causing libc callee-saved `ld s0..s11` to wipe
+  // the caller's ShadowRegs (and raw pointer returns to lack V=1). Replacing
+  // non-callee uses with a CrypDom thunk routes indirect calls through `switchs`
+  // + Step 3 return-pointer OID tagging while keeping direct calls untouched.
+  {
+    SmallVector<Function *, 16> RawDecls;
+    for (Function &F : M) {
+      if (!F.isDeclaration() || F.isIntrinsic() || !F.hasFnAttribute("crypdom-raw"))
+        continue;
+      if (F.isVarArg())
+        continue;
+      StringRef N = F.getName();
+      if (isLibCrypDomName(N) || N == "setjmp" || N == "_setjmp" ||
+          N == "sigsetjmp" || N == "longjmp" || N == "_longjmp" ||
+          N == "siglongjmp" || N == "vfork")
+        continue;
+      RawDecls.push_back(&F);
+    }
+
+    auto replaceInConst = [](auto &Self, Constant *C, Function *OldF,
+                             Function *NewF) -> Constant * {
+      if (C == OldF)
+        return NewF;
+      if (isa<ConstantData>(C) || isa<GlobalValue>(C) || isa<BlockAddress>(C))
+        return C;
+      bool Changed = false;
+      SmallVector<Constant *, 8> NewOps;
+      NewOps.reserve(C->getNumOperands());
+      for (unsigned i = 0, e = C->getNumOperands(); i < e; ++i) {
+        Constant *Op = cast<Constant>(C->getOperand(i));
+        Constant *NOp = Self(Self, Op, OldF, NewF);
+        if (NOp != Op)
+          Changed = true;
+        NewOps.push_back(NOp);
+      }
+      if (!Changed)
+        return C;
+      if (auto *CA = dyn_cast<ConstantArray>(C))
+        return ConstantArray::get(CA->getType(), NewOps);
+      if (auto *CS = dyn_cast<ConstantStruct>(C))
+        return ConstantStruct::get(CS->getType(), NewOps);
+      if (auto *CV = dyn_cast<ConstantVector>(C))
+        return ConstantVector::get(NewOps);
+      if (auto *CE = dyn_cast<ConstantExpr>(C))
+        return CE->getWithOperands(NewOps);
+      return C;
+    };
+
+    auto constContainsFn = [](auto &Self, Constant *C, Function *Target) -> bool {
+      if (C == Target)
+        return true;
+      if (isa<ConstantData>(C) || isa<GlobalValue>(C) || isa<BlockAddress>(C))
+        return false;
+      for (unsigned i = 0, e = C->getNumOperands(); i < e; ++i) {
+        if (Self(Self, cast<Constant>(C->getOperand(i)), Target))
+          return true;
+      }
+      return false;
+    };
+
+    for (Function *RawF : RawDecls) {
+      SmallVector<Use *, 8> InstUses;
+      SmallVector<GlobalVariable *, 4> InitGVs;
+
+      for (Use &U : RawF->uses()) {
+        User *Usr = U.getUser();
+        if (auto *I = dyn_cast<Instruction>(Usr)) {
+          if (isRawFunction(*I->getFunction()))
+            continue;
+          if (auto *CB = dyn_cast<CallBase>(I)) {
+            if (&U == &CB->getCalledOperandUse())
+              continue;
+          }
+          InstUses.push_back(&U);
+        }
+      }
+
+      for (GlobalVariable &GV : M.globals()) {
+        if (!GV.hasInitializer() || GV.hasAttribute("crypdom-raw") ||
+            GV.getName().starts_with("llvm.") ||
+            GV.getName().starts_with("__crypdom_"))
+          continue;
+        if (constContainsFn(constContainsFn, GV.getInitializer(), RawF))
+          InitGVs.push_back(&GV);
+      }
+
+      if (InstUses.empty() && InitGVs.empty())
+        continue;
+
+      // Mangle return/arg kind into thunk name so linkonce_odr merges only
+      // matching prototypes across TUs while preserving cross-TU fnptr equality.
+      FunctionType *FTy = RawF->getFunctionType();
+      std::string Suffix = "." + std::to_string(FTy->getNumParams());
+      Suffix += FTy->getReturnType()->isVoidTy()
+                    ? "v"
+                    : (FTy->getReturnType()->isPointerTy() ? "p" : "i");
+      std::string ThunkName =
+          ("__crypdom_raw_thunk." + RawF->getName() + Suffix).str();
+
+      Function *Thunk = M.getFunction(ThunkName);
+      if (!Thunk) {
+        Thunk = Function::Create(FTy, GlobalValue::LinkOnceODRLinkage,
+                                 ThunkName, &M);
+        Thunk->setVisibility(GlobalValue::HiddenVisibility);
+        Thunk->setCallingConv(RawF->getCallingConv());
+        Thunk->addFnAttr(Attribute::NoInline);
+        // Copy target-features / target-cpu from a defined CrypDom function so
+        // the thunk inherits +xcrypdom0p1 and identical ABI settings.
+        for (Function &RefF : M) {
+          if (!RefF.isDeclaration() && !isRawFunction(RefF) && &RefF != Thunk) {
+            if (RefF.hasFnAttribute("target-features"))
+              Thunk->addFnAttr(RefF.getFnAttribute("target-features"));
+            if (RefF.hasFnAttribute("target-cpu"))
+              Thunk->addFnAttr(RefF.getFnAttribute("target-cpu"));
+            break;
+          }
+        }
+
+        BasicBlock *Entry = BasicBlock::Create(Ctx, "entry", Thunk);
+        IRBuilder<> B(Entry);
+        SmallVector<Value *, 8> Args;
+        for (Argument &A : Thunk->args())
+          Args.push_back(&A);
+        CallInst *CI = B.CreateCall(FTy, RawF, Args);
+        CI->setCallingConv(RawF->getCallingConv());
+        CI->addFnAttr(Attribute::get(Ctx, "crypdom-raw-call"));
+        if (FTy->getReturnType()->isVoidTy())
+          B.CreateRetVoid();
+        else
+          B.CreateRet(CI);
+      }
+
+      for (Use *U : InstUses)
+        U->set(Thunk);
+      for (GlobalVariable *GV : InitGVs)
+        GV->setInitializer(
+            replaceInConst(replaceInConst, GV->getInitializer(), RawF, Thunk));
+    }
+  }
+
+  // Step -0.25: Protect mid-end synthesized pointer lookup tables (e.g.
+  // SimplifyCFG SwitchToLookupTable `@switch.table.*` constant `[N x ptr]`).
+  // Because these tables are synthesized after Clang CodeGen, neither their
+  // pointer elements have `.crypdom_meta` entries nor their loads carry
+  // `!crypdom` metadata. Encrypt them via `.crypdom_meta` and lower their
+  // pointer loads to `lf.c` so loaded pointers preserve valid V=1 + target OID.
+  SmallVector<Constant *, 32> SynthMetaRecords;
+  {
+    DenseSet<GlobalVariable *> MetaCoveredGVs;
+    for (GlobalVariable &MGV : M.globals()) {
+      if (MGV.getSection() != ".crypdom_meta" || !MGV.hasInitializer())
+        continue;
+      if (auto *CA = dyn_cast<ConstantArray>(MGV.getInitializer())) {
+        for (unsigned I = 0, E = CA->getNumOperands(); I < E; ++I) {
+          if (auto *CS = dyn_cast<ConstantStruct>(CA->getOperand(I))) {
+            if (CS->getNumOperands() >= 2) {
+              if (auto *Owner = dyn_cast<GlobalVariable>(
+                      CS->getOperand(1)->stripPointerCastsAndAliases()))
+                MetaCoveredGVs.insert(Owner);
+            }
+          }
+        }
+      }
+    }
+
+    auto getUnderlyingGV = [](const Constant *C) -> const GlobalValue * {
+      const Value *V = C->stripPointerCastsAndAliases();
+      while (auto *CE = dyn_cast<ConstantExpr>(V)) {
+        if (CE->getOpcode() == Instruction::GetElementPtr ||
+            CE->getOpcode() == Instruction::BitCast ||
+            CE->getOpcode() == Instruction::AddrSpaceCast)
+          V = CE->getOperand(0)->stripPointerCastsAndAliases();
+        else
+          break;
+      }
+      return dyn_cast<GlobalValue>(V);
+    };
+
+    StructType *RecTy = StructType::get(
+        Ctx, {PtrTy, PtrTy, PtrTy, I8Ty, I8Ty, I8Ty, I8Ty, I32Ty},
+        /*isPacked=*/true);
+    Constant *NullP = ConstantPointerNull::get(cast<PointerType>(PtrTy));
+    Function *LfCFn =
+        Intrinsic::getOrInsertDeclaration(&M, Intrinsic::riscv_crypdom_lf_c);
+    uint64_t FnPtrFID = (getCrypDomFidMode(M) == "off") ? 0ULL : 1ULL;
+
+    for (GlobalVariable &GV : M.globals()) {
+      if (!GV.hasInitializer() || GV.hasSection() ||
+          GV.hasAttribute("crypdom-raw") || GV.getName().starts_with("llvm.") ||
+          GV.getName().starts_with("__crypdom_") || MetaCoveredGVs.count(&GV))
+        continue;
+      if (!GV.hasPrivateLinkage() && !GV.hasInternalLinkage())
+        continue;
+      auto *ATy = dyn_cast<ArrayType>(GV.getValueType());
+      if (!ATy || !ATy->getElementType()->isPointerTy() ||
+          ATy->getNumElements() == 0)
+        continue;
+
+      // Only handle mid-end synthesized tables whose users are untagged loads.
+      SmallVector<LoadInst *, 8> PtrLoads;
+      bool HasUntaggedPtrLoad = false;
+      bool HasNonLoadUse = false;
+      auto scanUsers = [&](auto &Self, Value *V) -> void {
+        for (User *U : V->users()) {
+          if (auto *GEP = dyn_cast<GetElementPtrInst>(U)) {
+            Self(Self, GEP);
+          } else if (auto *CE = dyn_cast<ConstantExpr>(U)) {
+            if (CE->getOpcode() == Instruction::GetElementPtr ||
+                CE->getOpcode() == Instruction::BitCast)
+              Self(Self, CE);
+            else
+              HasNonLoadUse = true;
+          } else if (auto *LI = dyn_cast<LoadInst>(U)) {
+            if (LI->getType()->isPointerTy() && !isRawFunction(*LI->getFunction())) {
+              PtrLoads.push_back(LI);
+              HasUntaggedPtrLoad = true;
+            }
+          } else {
+            HasNonLoadUse = true;
+          }
+        }
+      };
+      scanUsers(scanUsers, &GV);
+      if (!HasUntaggedPtrLoad || HasNonLoadUse)
+        continue;
+
+      // Check element target kinds (all Function => FID_CP, else FID_DP).
+      Constant *Init = GV.getInitializer();
+      bool AnyNonNull = false;
+      bool AllFunc = true;
+      SmallVector<std::pair<Constant *, uint8_t>, 16> Targets;
+      uint64_t N = ATy->getNumElements();
+      Targets.reserve(N);
+      for (uint64_t I = 0; I < N; ++I) {
+        Constant *Elt = Init->getAggregateElement(I);
+        Constant *TargetSym = NullP;
+        uint8_t TargetKind = 0;
+        if (Elt && !Elt->isNullValue()) {
+          AnyNonNull = true;
+          if (const GlobalValue *TGV = getUnderlyingGV(Elt)) {
+            if (isa<Function>(TGV)) {
+              TargetSym = const_cast<GlobalValue *>(TGV);
+              TargetKind = 2; // FUNC
+            } else if (const auto *TGVar = dyn_cast<GlobalVariable>(TGV)) {
+              AllFunc = false;
+              if (TGVar->hasAttribute("crypdom-raw")) {
+                TargetSym = NullP;
+                TargetKind = 3; // RAW
+              } else {
+                TargetSym = const_cast<GlobalVariable *>(TGVar);
+                TargetKind = 1; // OBJ
+              }
+            }
+          } else {
+            AllFunc = false;
+            TargetSym = NullP;
+            TargetKind = 3; // RAW
+          }
+        }
+        Targets.emplace_back(TargetSym, TargetKind);
+      }
+
+      uint64_t SlotFID = (AnyNonNull && AllFunc) ? FnPtrFID : DataPtrFID;
+      if (GV.getAlign().valueOrOne() < Align(8))
+        GV.setAlignment(Align(8));
+
+      for (uint64_t I = 0; I < N; ++I) {
+        uint64_t Off = I * 8ULL;
+        Constant *FieldAddr =
+            Off ? ConstantExpr::getGetElementPtr(
+                      I8Ty, &GV, ConstantInt::get(I64Ty, Off))
+                : static_cast<Constant *>(&GV);
+        Constant *Fields[] = {
+            FieldAddr,
+            static_cast<Constant *>(&GV),
+            Targets[I].first,
+            ConstantInt::get(I8Ty, SlotFID & 7U),
+            ConstantInt::get(I8Ty, 1U), // form_r = 1
+            ConstantInt::get(I8Ty, 1U), // owner_kind = OBJ
+            ConstantInt::get(I8Ty, Targets[I].second),
+            ConstantInt::get(I32Ty, 1U),
+        };
+        SynthMetaRecords.push_back(ConstantStruct::get(RecTy, Fields));
+      }
+
+      for (LoadInst *LI : PtrLoads) {
+        IRBuilder<> B(LI);
+        CallInst *LfC = B.CreateCall(
+            LfCFn, {LI->getPointerOperand(), ConstantInt::get(I64Ty, SlotFID)},
+            "cd.swtbl.ptr");
+        LI->replaceAllUsesWith(LfC);
+        LI->eraseFromParent();
+      }
+    }
   }
 
   // Step 0: Promote defined globals (mutable data and >= 8B constant strings /
@@ -1101,15 +1510,130 @@ static bool runCrypDomLateLower(Module &M) {
         U->set(Res);
     }
 
+    // ------------------------------------------------------------------
+    // Step 4: Lower @llvm.va_copy to CrypDom LF.C + SF.C so va_list keeps
+    // caller stack OID across va_copy().
+    // ------------------------------------------------------------------
+    SmallVector<IntrinsicInst *, 4> VaCopies;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+          if (II->getIntrinsicID() == Intrinsic::vacopy)
+            VaCopies.push_back(II);
+        }
+      }
+    }
+    for (IntrinsicInst *II : VaCopies) {
+      IRBuilder<> B(II);
+      Value *FidVal = ConstantInt::get(I64Ty, DataPtrFID);
+      Value *Cur = B.CreateCall(LfCFn, {II->getArgOperand(1), FidVal}, "cd.vacopy");
+      B.CreateCall(SfCFn, {Cur, II->getArgOperand(0), FidVal});
+      II->eraseFromParent();
+    }
+
+    // ------------------------------------------------------------------
+    // Step 5: Derived-Pointer Provenance Preservation for @llvm.ptrmask and
+    // inttoptr(arith(ptrtoint(base))) (e.g. aligned allocators like GCC
+    // ggc-page.c `(allocation + pagesize - 1) & -pagesize`).
+    // Rebase via rstoid(base) + sub + GEP(base, diff) so hardware AND/OR/XOR
+    // remains strict while legitimate aligned pointers keep base OID.
+    // ------------------------------------------------------------------
+    SmallVector<IntrinsicInst *, 4> PtrMasks;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+          if (II->getIntrinsicID() == Intrinsic::ptrmask)
+            PtrMasks.push_back(II);
+        }
+      }
+    }
+    for (IntrinsicInst *II : PtrMasks) {
+      IRBuilder<> B(II);
+      Value *Base = II->getArgOperand(0);
+      Value *Mask = II->getArgOperand(1);
+      if (!Mask->getType()->isIntegerTy(64))
+        Mask = B.CreateZExtOrTrunc(Mask, I64Ty);
+      Value *BaseRaw = B.CreateCall(RstOidFn, {Base}, "cd.pm.raw");
+      Value *BaseInt = B.CreatePtrToInt(BaseRaw, I64Ty);
+      Value *Masked = B.CreateAnd(BaseInt, Mask, "cd.pm.and");
+      Value *Diff = B.CreateSub(Masked, BaseInt, "cd.pm.diff");
+      Value *Rebased = B.CreateGEP(I8Ty, Base, Diff, "cd.pm.ptr");
+      II->replaceAllUsesWith(Rebased);
+      II->eraseFromParent();
+    }
+
+    DominatorTree DT2(F);
+    SmallVector<IntToPtrInst *, 8> DerivedITPs;
+    for (BasicBlock &BB : F) {
+      if (!DT2.isReachableFromEntry(&BB))
+        continue;
+      for (Instruction &I : BB) {
+        if (auto *ITP = dyn_cast<IntToPtrInst>(&I)) {
+          if (ITP->getOperand(0)->getType()->isIntegerTy(64))
+            DerivedITPs.push_back(ITP);
+        }
+      }
+    }
+    for (IntToPtrInst *ITP : DerivedITPs) {
+      SmallVector<Value *, 16> WL;
+      SmallPtrSet<Value *, 16> Vis;
+      WL.push_back(ITP->getOperand(0));
+      Vis.insert(ITP->getOperand(0));
+      Value *UniqueBase = nullptr;
+      bool Ambiguous = false;
+      unsigned Steps = 0;
+      while (!WL.empty() && Steps++ < 24 && !Ambiguous) {
+        Value *V = WL.pop_back_val();
+        if (auto *PTI = dyn_cast<PtrToIntInst>(V)) {
+          Value *B = PTI->getPointerOperand();
+          if (isa<ConstantPointerNull>(B))
+            continue;
+          if (!UniqueBase)
+            UniqueBase = B;
+          else if (UniqueBase != B)
+            Ambiguous = true;
+        } else if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+          unsigned Opc = BO->getOpcode();
+          if (Opc == Instruction::Add || Opc == Instruction::Sub ||
+              Opc == Instruction::And || Opc == Instruction::Or ||
+              Opc == Instruction::Xor) {
+            for (unsigned Op = 0; Op < 2; ++Op) {
+              Value *OpV = BO->getOperand(Op);
+              if (Vis.insert(OpV).second)
+                WL.push_back(OpV);
+            }
+          }
+        }
+      }
+      if (Ambiguous || !UniqueBase)
+        continue;
+      bool Dominates = false;
+      if (isa<Argument>(UniqueBase))
+        Dominates = true;
+      else if (auto *BaseI = dyn_cast<Instruction>(UniqueBase))
+        Dominates = DT2.dominates(BaseI, ITP);
+      if (!Dominates)
+        continue;
+      IRBuilder<> B(ITP);
+      Value *BaseRaw = B.CreateCall(RstOidFn, {UniqueBase}, "cd.p2i.raw");
+      Value *BaseInt = B.CreatePtrToInt(BaseRaw, I64Ty);
+      Value *Diff = B.CreateSub(ITP->getOperand(0), BaseInt, "cd.p2i.diff");
+      Value *Rebased = B.CreateGEP(I8Ty, UniqueBase, Diff, "cd.p2i.ptr");
+      ITP->replaceAllUsesWith(Rebased);
+      ITP->eraseFromParent();
+    }
+
   }
 
-  // Emit .crypdom_meta entries for all generated @__crypdom_got.<GV> slots!
-  if (!NewGotEntries.empty()) {
+  // Emit .crypdom_meta entries for all generated @__crypdom_got.<GV> slots
+  // and mid-end synthesized pointer lookup tables!
+  if (!NewGotEntries.empty() || !SynthMetaRecords.empty()) {
     StructType *RecTy = StructType::get(
         Ctx, {PtrTy, PtrTy, PtrTy, I8Ty, I8Ty, I8Ty, I8Ty, I32Ty},
         /*isPacked=*/true);
     Constant *NullP = ConstantPointerNull::get(cast<PointerType>(PtrTy));
-    SmallVector<Constant *, 32> Records;
+    SmallVector<Constant *, 32> Records(SynthMetaRecords.begin(),
+                                        SynthMetaRecords.end());
     for (auto [Slot, TargetGV] : NewGotEntries) {
       Constant *Fields[] = {
           Slot,
@@ -1160,4 +1684,147 @@ PreservedAnalyses RISCVCrypDomLateLowerPass::run(Module &M,
 
 ModulePass *llvm::createRISCVCrypDomLateLowerPass() {
   return new RISCVCrypDomLateLowerLegacyPass();
+}
+
+static bool sinkCrypDomConstantGEPs(Function &F) {
+  Module &M = *F.getParent();
+  if (!isCrypDomEnabled(M) || F.isDeclaration() || isRawFunction(F))
+    return false;
+
+  const DataLayout &DL = M.getDataLayout();
+  LLVMContext &Ctx = F.getContext();
+  Type *I8Ty = Type::getInt8Ty(Ctx);
+  Type *I64Ty = Type::getInt64Ty(Ctx);
+  bool Changed = false;
+
+  for (unsigned Iter = 0; Iter < 3; ++Iter) {
+    bool IterChanged = false;
+    SmallVector<GetElementPtrInst *, 32> Worklist;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+          APInt Off(64, 0);
+          if (GEP->accumulateConstantOffset(DL, Off) && Off != 0)
+            Worklist.push_back(GEP);
+        }
+      }
+    }
+
+    for (GetElementPtrInst *GEP : Worklist) {
+      if (GEP->use_empty())
+        continue;
+      BasicBlock *DefBB = GEP->getParent();
+      Value *Base = GEP->getPointerOperand();
+      if (isa<Constant>(Base))
+        continue;
+      APInt Off(64, 0);
+      if (!GEP->accumulateConstantOffset(DL, Off) || Off == 0)
+        continue;
+
+      SmallVector<Use *, 8> CrossBBUses;
+      for (Use &U : GEP->uses()) {
+        auto *UI = dyn_cast<Instruction>(U.getUser());
+        if (!UI)
+          continue;
+        if (auto *PN = dyn_cast<PHINode>(UI)) {
+          if (PN->getIncomingBlock(U) != DefBB)
+            CrossBBUses.push_back(&U);
+        } else if (UI->getParent() != DefBB) {
+          CrossBBUses.push_back(&U);
+        }
+      }
+      if (CrossBBUses.empty())
+        continue;
+
+      Constant *OffVal = ConstantInt::get(I64Ty, Off);
+      DenseMap<BasicBlock *, GetElementPtrInst *> PerBBNonMem;
+      DenseMap<BasicBlock *, GetElementPtrInst *> PerBBPhiTerm;
+
+      auto isFoldableMemUser = [](Instruction *UI) -> bool {
+        if (isa<LoadInst>(UI) || isa<StoreInst>(UI))
+          return true;
+        if (auto *II = dyn_cast<IntrinsicInst>(UI)) {
+          Intrinsic::ID IID = II->getIntrinsicID();
+          return IID == Intrinsic::riscv_crypdom_lf_c ||
+                 IID == Intrinsic::riscv_crypdom_lf_d ||
+                 IID == Intrinsic::riscv_crypdom_sf_c ||
+                 IID == Intrinsic::riscv_crypdom_sf_d;
+        }
+        return false;
+      };
+
+      for (Use *U : CrossBBUses) {
+        Instruction *UI = cast<Instruction>(U->getUser());
+        if (auto *PN = dyn_cast<PHINode>(UI)) {
+          BasicBlock *IncBB = PN->getIncomingBlock(*U);
+          auto &Slot = PerBBPhiTerm[IncBB];
+          if (!Slot) {
+            Slot = GetElementPtrInst::Create(
+                I8Ty, Base, {OffVal}, "cd.gep.sink",
+                IncBB->getTerminator()->getIterator());
+            Slot->setDebugLoc(GEP->getDebugLoc());
+          }
+          U->set(Slot);
+          IterChanged = true;
+        } else if (isFoldableMemUser(UI)) {
+          // Place a dedicated clone right before the memory op so SelectionDAG
+          // folds the constant offset directly into lf.c/sf.c/ld/sd imm(base).
+          auto *Clone = GetElementPtrInst::Create(I8Ty, Base, {OffVal},
+                                                  "cd.gep.fold",
+                                                  UI->getIterator());
+          Clone->setDebugLoc(UI->getDebugLoc());
+          U->set(Clone);
+          IterChanged = true;
+        } else {
+          BasicBlock *UBB = UI->getParent();
+          auto &Slot = PerBBNonMem[UBB];
+          if (!Slot) {
+            // Insert before the earliest user in UBB (or first non-PHI).
+            Instruction *InsPt = &*UBB->getFirstNonPHIIt();
+            for (Instruction &Scan : *UBB) {
+              if (&Scan == UI) {
+                InsPt = UI;
+                break;
+              }
+            }
+            Slot = GetElementPtrInst::Create(I8Ty, Base, {OffVal},
+                                             "cd.gep.sink",
+                                             InsPt->getIterator());
+            Slot->setDebugLoc(GEP->getDebugLoc());
+          }
+          // Ensure Slot dominates UI (if UI appears earlier than Slot in UBB).
+          if (UI->comesBefore(Slot))
+            Slot->moveBefore(UI->getIterator());
+          U->set(Slot);
+          IterChanged = true;
+        }
+      }
+
+      if (GEP->use_empty())
+        GEP->eraseFromParent();
+    }
+
+    if (!IterChanged)
+      break;
+    Changed = true;
+  }
+
+  return Changed;
+}
+
+namespace {
+class RISCVCrypDomSinkGEPLegacyPass : public FunctionPass {
+public:
+  static char ID;
+  RISCVCrypDomSinkGEPLegacyPass() : FunctionPass(ID) {}
+  bool runOnFunction(Function &F) override { return sinkCrypDomConstantGEPs(F); }
+  StringRef getPassName() const override {
+    return "RISCV CrypDom Constant-GEP Sink";
+  }
+};
+char RISCVCrypDomSinkGEPLegacyPass::ID = 0;
+} // namespace
+
+FunctionPass *llvm::createRISCVCrypDomSinkGEPPass() {
+  return new RISCVCrypDomSinkGEPLegacyPass();
 }

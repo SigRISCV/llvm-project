@@ -3691,6 +3691,8 @@ bool RegisterCoalescer::isHighCostLiveInterval(LiveInterval &LI) {
 }
 
 bool RegisterCoalescer::joinVirtRegs(CoalescerPair &CP) {
+  if (!TII->canCoalesceVirtualRegisters(*MF, CP.getDstReg(), CP.getSrcReg()))
+    return false;
   SmallVector<VNInfo *, 16> NewVNInfo;
   LiveInterval &RHS = LIS->getInterval(CP.getSrcReg());
   LiveInterval &LHS = LIS->getInterval(CP.getDstReg());
@@ -3867,6 +3869,7 @@ bool RegisterCoalescer::joinVirtRegs(CoalescerPair &CP) {
     LIS->extendToIndices((LiveRange &)LHS, EndPoints);
   }
 
+  TII->noteClonedVirtualRegister(*MF, CP.getDstReg(), CP.getSrcReg());
   return true;
 }
 
