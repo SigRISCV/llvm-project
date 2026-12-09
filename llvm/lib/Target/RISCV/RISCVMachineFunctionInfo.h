@@ -19,6 +19,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 
 namespace llvm {
@@ -103,6 +104,7 @@ private:
   DenseMap<Register, CrypDomRegClass> CrypDomVRegClass;
   DenseMap<int, CrypDomRegClass> CrypDomSpillSlotClass;
   bool CrypDomUseCS = false;
+  bool CrypDomNeedFrameOid = false;
   bool CrypDomHasRA = false;
   uint8_t CrypDomSCount = 0;
   int64_t CrypDomCSOffset = 0;
@@ -293,17 +295,42 @@ public:
     return It == CrypDomSpillSlotClass.end() ? CrypDomRegClass::Unknown : It->second;
   }
 
+  /// True if MF has user local stack objects (allocas/VLAs/FP/BP) and
+  /// therefore requires per-frame `setoid sp, sp` + SavedSPReg preservation.
+  /// Pure register-only functions (0 local allocas, e.g. recursive helpers)
+  /// still encrypt ra/s-regs with CALLEESAVE/CALLEERESTORE under caller sp OID
+  /// + exact EA + FID=F_CS without reserving s0 or running setoid sp, sp.
+  static bool needsCrypDomFrameOid(const MachineFunction &MF) {
+    if (!isCrypDomFunction(MF))
+      return false;
+    // Entry points potentially invoked directly from __raw CRT/kernel/signal
+    // trampolines (where SR[sp].V == 0) MUST run `setoid sp, sp`.
+    const Function &F = MF.getFunction();
+    if (F.getName() == "main" || F.hasAddressTaken() || F.hasSection())
+      return true;
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    if (MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken())
+      return true;
+    for (const BasicBlock &BB : MF.getFunction())
+      for (const Instruction &I : BB)
+        if (isa<AllocaInst>(&I))
+          return true;
+    return false;
+  }
+
   bool hasCrypDomCalleeSave() const { return CrypDomUseCS; }
+  bool hasCrypDomFrameOid() const { return CrypDomNeedFrameOid; }
   bool getCrypDomHasRA() const { return CrypDomHasRA; }
   uint8_t getCrypDomSCount() const { return CrypDomSCount; }
   uint8_t getCrypDomSeq() const {
     return static_cast<uint8_t>((CrypDomHasRA ? 16U : 0U) | (CrypDomSCount & 0xFU));
   }
   int64_t getCrypDomCSOffset() const { return CrypDomCSOffset; }
-  void setCrypDomCalleeSave(bool HasRA, uint8_t SCount) {
+  void setCrypDomCalleeSave(bool HasRA, uint8_t SCount, bool NeedFrameOid) {
     CrypDomUseCS = true;
     CrypDomHasRA = HasRA;
     CrypDomSCount = SCount;
+    CrypDomNeedFrameOid = NeedFrameOid;
   }
   void setCrypDomCSOffset(int64_t Off) { CrypDomCSOffset = Off; }
 };

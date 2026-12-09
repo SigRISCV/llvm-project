@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // CrypDom (xcrypdom0p1) IR intrinsics with precise memory attributes so
-// mid-end optimizations (GVN/CSE/LICM/DSE) continue to work cleanly.
+// mid-end optimizations (GVN/CSE/LICM/DSE/Inliner) continue to work cleanly.
 //
 //===----------------------------------------------------------------------===//
 
@@ -16,21 +16,27 @@ let TargetPrefix = "riscv" in {
   //   lf.d(ptr base, i64 fid) -> i64
   //   lf.c(ptr base, i64 fid) -> ptr
   def int_riscv_crypdom_lf_d
-      : Intrinsic<[llvm_i64_ty], [llvm_ptr_ty, llvm_i64_ty],
-                  [IntrArgMemOnly, IntrReadMem, ImmArg<ArgIndex<1>>]>;
+      : DefaultAttrsIntrinsic<[llvm_i64_ty], [llvm_ptr_ty, llvm_i64_ty],
+                  [IntrArgMemOnly, IntrReadMem, NoCapture<ArgIndex<0>>,
+                   ReadOnly<ArgIndex<0>>, ImmArg<ArgIndex<1>>]>;
   def int_riscv_crypdom_lf_c
-      : Intrinsic<[llvm_ptr_ty], [llvm_ptr_ty, llvm_i64_ty],
-                  [IntrArgMemOnly, IntrReadMem, ImmArg<ArgIndex<1>>]>;
+      : DefaultAttrsIntrinsic<[llvm_ptr_ty], [llvm_ptr_ty, llvm_i64_ty],
+                  [IntrArgMemOnly, IntrReadMem, NoCapture<ArgIndex<0>>,
+                   ReadOnly<ArgIndex<0>>, ImmArg<ArgIndex<1>>]>;
 
   // Field-domain encrypted stores:
   //   sf.d(i64 val, ptr base, i64 fid)
   //   sf.c(ptr val, ptr base, i64 fid)
+  // Note: ArgIndex<0> on sf.c is the pointer value being stored (may escape),
+  // while ArgIndex<1> is the destination address (nocapture, writeonly).
   def int_riscv_crypdom_sf_d
-      : Intrinsic<[], [llvm_i64_ty, llvm_ptr_ty, llvm_i64_ty],
-                  [IntrArgMemOnly, IntrWriteMem, ImmArg<ArgIndex<2>>]>;
+      : DefaultAttrsIntrinsic<[], [llvm_i64_ty, llvm_ptr_ty, llvm_i64_ty],
+                  [IntrArgMemOnly, IntrWriteMem, NoCapture<ArgIndex<1>>,
+                   WriteOnly<ArgIndex<1>>, ImmArg<ArgIndex<2>>]>;
   def int_riscv_crypdom_sf_c
-      : Intrinsic<[], [llvm_ptr_ty, llvm_ptr_ty, llvm_i64_ty],
-                  [IntrArgMemOnly, IntrWriteMem, ImmArg<ArgIndex<2>>]>;
+      : DefaultAttrsIntrinsic<[], [llvm_ptr_ty, llvm_ptr_ty, llvm_i64_ty],
+                  [IntrArgMemOnly, IntrWriteMem, NoCapture<ArgIndex<1>>,
+                   WriteOnly<ArgIndex<1>>, ImmArg<ArgIndex<2>>]>;
 
   // Domain allocation / revocation:
   //   setoid(ptr) -> ptr : IntrNoMem + IntrHasSideEffects prevents CSE/GVN
@@ -38,9 +44,9 @@ let TargetPrefix = "riscv" in {
   //                        while not aliasing normal program memory.
   //   rstoid(ptr) -> ptr : pure value-preserving ShadowReg clear.
   def int_riscv_crypdom_setoid
-      : Intrinsic<[llvm_ptr_ty], [llvm_ptr_ty],
+      : DefaultAttrsIntrinsic<[llvm_ptr_ty], [llvm_ptr_ty],
                   [IntrNoMem, IntrHasSideEffects]>;
   def int_riscv_crypdom_rstoid
-      : Intrinsic<[llvm_ptr_ty], [llvm_ptr_ty],
+      : DefaultAttrsIntrinsic<[llvm_ptr_ty], [llvm_ptr_ty],
                   [IntrNoMem, IntrSpeculatable]>;
 }

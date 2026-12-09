@@ -387,6 +387,100 @@ bool lowerCrypDomMemOps(Module &M) {
   return Changed;
 }
 
+/// Return true if GlobalVariable GV requires a CrypDom OID (.crypdom_got)
+/// inside Function F. Ordinary non-pointer data globals and read-only string
+/// literals that are only accessed via plain loads/stores/memops or passed to
+/// external __raw/libc functions do NOT need .crypdom_got indirection.
+bool globalNeedsGotInFunction(GlobalVariable *GV, Function &F,
+                              const DominatorTree &DT) {
+  SmallVector<Value *, 16> Worklist;
+  SmallPtrSet<Value *, 16> Visited;
+  for (BasicBlock &BB : F) {
+    if (!DT.isReachableFromEntry(&BB))
+      continue;
+    for (Instruction &I : BB) {
+      if (isa<DbgInfoIntrinsic>(&I))
+        continue;
+      for (const Use &U : I.operands()) {
+        if (U.get() != GV)
+          continue;
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+          if (Visited.insert(GEP).second)
+            Worklist.push_back(GEP);
+        } else if (auto *BC = dyn_cast<BitCastInst>(&I)) {
+          if (Visited.insert(BC).second)
+            Worklist.push_back(BC);
+        } else if (isa<LoadInst>(&I) || isa<ICmpInst>(&I)) {
+          // Plain data load or pointer comparison.
+        } else if (isa<StoreInst>(&I)) {
+          if (U.getOperandNo() != StoreInst::getPointerOperandIndex())
+            return true;
+        } else if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+          Intrinsic::ID IID = II->getIntrinsicID();
+          if (IID == Intrinsic::memcpy || IID == Intrinsic::memmove ||
+              IID == Intrinsic::memset || IID == Intrinsic::memcpy_inline ||
+              IID == Intrinsic::memset_inline ||
+              IID == Intrinsic::lifetime_start ||
+              IID == Intrinsic::lifetime_end) {
+            continue;
+          }
+          return true;
+        } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+          Function *Callee = CB->getCalledFunction();
+          if (CB->hasFnAttr("crypdom-raw-call") ||
+              (Callee && Callee->hasFnAttribute("crypdom-raw"))) {
+            continue;
+          }
+          return true;
+        } else {
+          return true;
+        }
+      }
+    }
+  }
+
+  while (!Worklist.empty()) {
+    Value *V = Worklist.pop_back_val();
+    for (const Use &U : V->uses()) {
+      auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I || isa<DbgInfoIntrinsic>(I))
+        continue;
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+        if (Visited.insert(GEP).second)
+          Worklist.push_back(GEP);
+      } else if (auto *BC = dyn_cast<BitCastInst>(I)) {
+        if (Visited.insert(BC).second)
+          Worklist.push_back(BC);
+      } else if (isa<LoadInst>(I) || isa<ICmpInst>(I)) {
+        continue;
+      } else if (isa<StoreInst>(I)) {
+        if (U.getOperandNo() != StoreInst::getPointerOperandIndex())
+          return true;
+      } else if (auto *II = dyn_cast<IntrinsicInst>(I)) {
+        Intrinsic::ID IID = II->getIntrinsicID();
+        if (IID == Intrinsic::memcpy || IID == Intrinsic::memmove ||
+            IID == Intrinsic::memset || IID == Intrinsic::memcpy_inline ||
+            IID == Intrinsic::memset_inline ||
+            IID == Intrinsic::lifetime_start ||
+            IID == Intrinsic::lifetime_end) {
+          continue;
+        }
+        return true;
+      } else if (auto *CB = dyn_cast<CallBase>(I)) {
+        Function *Callee = CB->getCalledFunction();
+        if (CB->hasFnAttr("crypdom-raw-call") ||
+            (Callee && Callee->hasFnAttribute("crypdom-raw"))) {
+          continue;
+        }
+        return true;
+      } else {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /// Find the optimal dominating insertion point for loading @__crypdom_got.GV
 /// inside Function F: placed in the nearest common dominator of all reachable
 /// uses, hoisted out of enclosing loops to their preheader when possible, and
@@ -518,12 +612,12 @@ static bool runCrypDomLateLower(Module &M) {
       F.addFnAttr("crypdom-raw");
   }
 
-  // Step 0: Promote mutable defined globals of size >= 8 bytes to at least
-  // 8-byte alignment so kernel copyin/copyout & CrypDom 8-byte accesses never
-  // fall off an alignment cliff (e.g. char buf[8192] landing at %8 == 4).
+  // Step 0: Promote defined globals (mutable data and >= 8B constant strings /
+  // arrays) to at least 8-byte alignment so kernel copyin/copyout & inline
+  // memcpy expansion after SETOID tagging never fall off an alignment cliff.
   const DataLayout &DL = M.getDataLayout();
   for (GlobalVariable &GV : M.globals()) {
-    if (!GV.isDeclaration() && !GV.isConstant() && shouldIndirectGlobal(&GV)) {
+    if (!GV.isDeclaration() && !GV.hasSection() && shouldIndirectGlobal(&GV)) {
       Type *ValTy = GV.getValueType();
       if (ValTy->isSized()) {
         TypeSize Sz = DL.getTypeAllocSize(ValTy);
@@ -576,7 +670,8 @@ static bool runCrypDomLateLower(Module &M) {
           continue;
         for (Use &U : I.operands()) {
           if (auto *GV = dyn_cast<GlobalVariable>(U.get())) {
-            if (shouldIndirectGlobal(GV) && UsedGlobalSet.insert(GV).second)
+            if (shouldIndirectGlobal(GV) && UsedGlobalSet.insert(GV).second &&
+                globalNeedsGotInFunction(GV, F, DT))
               UsedGlobals.push_back(GV);
           }
         }
@@ -634,12 +729,23 @@ static bool runCrypDomLateLower(Module &M) {
     if (!EscapingAllocas.empty()) {
       Instruction *EntryInsertPt = getPostAllocaInsertPoint(F);
       for (AllocaInst *AI : EscapingAllocas) {
+        // Promote >= 8B escaping allocas to 8-byte alignment and propagate
+        // alignment onto the SETOID result & MemIntrinsic uses so SelectionDAG
+        // can still expand small constant memcpy/memset inline (without seeing
+        // the underlying FrameIndex).
+        if (auto AllocSz = AI->getAllocationSize(DL)) {
+          if (!AllocSz->isScalable() && AllocSz->getFixedValue() >= 8 &&
+              AI->getAlign() < Align(8)) {
+            AI->setAlignment(Align(8));
+          }
+        }
         Instruction *Pt =
             (AI->getParent() == &F.getEntryBlock()) ? EntryInsertPt
                                                     : AI->getNextNode();
         IRBuilder<> B(Pt);
         CallInst *Tagged =
             B.CreateCall(SetOidFn, {AI}, AI->getName() + ".oid");
+        Tagged->addRetAttr(Attribute::getWithAlignment(Ctx, AI->getAlign()));
         SmallVector<Use *, 16> UsesToReplace;
         for (Use &U : AI->uses()) {
           User *Usr = U.getUser();
@@ -654,8 +760,28 @@ static bool runCrypDomLateLower(Module &M) {
           }
           UsesToReplace.push_back(&U);
         }
-        for (Use *U : UsesToReplace)
+        for (Use *U : UsesToReplace) {
+          if (auto *MI = dyn_cast<MemIntrinsic>(U->getUser())) {
+            if (U->getOperandNo() == 0) {
+              Align Cur = MI->getDestAlign().valueOrOne();
+              if (AI->getAlign() > Cur)
+                MI->setDestAlignment(AI->getAlign());
+            } else if (auto *MTI = dyn_cast<MemTransferInst>(MI);
+                       MTI && U->getOperandNo() == 1) {
+              Align Cur = MTI->getSourceAlign().valueOrOne();
+              if (AI->getAlign() > Cur)
+                MTI->setSourceAlignment(AI->getAlign());
+            }
+            if (auto *MTI = dyn_cast<MemTransferInst>(MI)) {
+              if (auto *SrcGV = dyn_cast<GlobalVariable>(MTI->getRawSource())) {
+                Align SrcA = SrcGV->getAlign().valueOrOne();
+                if (SrcA > MTI->getSourceAlign().valueOrOne())
+                  MTI->setSourceAlignment(SrcA);
+              }
+            }
+          }
           U->set(Tagged);
+        }
       }
     }
 

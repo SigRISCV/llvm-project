@@ -40,6 +40,7 @@
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstVisitor.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsRISCV.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
@@ -2511,6 +2512,32 @@ bool CallAnalyzer::visitCallBase(CallBase &Call) {
 
     case Intrinsic::load_relative:
       onLoadRelativeIntrinsic();
+      return false;
+
+    case Intrinsic::riscv_crypdom_lf_c:
+    case Intrinsic::riscv_crypdom_lf_d:
+      if (EnableLoadElimination &&
+          !LoadAddrSet.insert(II->getArgOperand(0)).second) {
+        onLoadEliminationOpportunity();
+        return true;
+      }
+      onMemAccess();
+      return false;
+
+    case Intrinsic::riscv_crypdom_sf_c:
+    case Intrinsic::riscv_crypdom_sf_d:
+      disableLoadElimination();
+      // Struct-copy lowering splits a single memcpy into paired lf.{c,d}+sf.{c,d}
+      // plus a shorter memcpy with zero net machine instructions; avoid
+      // over-penalizing the inline cost of functions with struct copies.
+      if (auto *SrcII = dyn_cast<IntrinsicInst>(II->getArgOperand(0))) {
+        Intrinsic::ID SrcID = SrcII->getIntrinsicID();
+        if ((SrcID == Intrinsic::riscv_crypdom_lf_c ||
+             SrcID == Intrinsic::riscv_crypdom_lf_d) &&
+            SrcII->getParent() == II->getParent() && SrcII->hasOneUse())
+          return true;
+      }
+      onMemAccess();
       return false;
 
     case Intrinsic::memset:
