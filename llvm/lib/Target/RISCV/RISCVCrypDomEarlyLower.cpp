@@ -446,10 +446,57 @@ bool lowerCrypDomMemOps(Module &M) {
   return Changed;
 }
 
+/// Return true if formal argument Arg of a defined Function only has plain
+/// non-CrypDom data uses (plain load/store/GEP/ICmp/memop/__raw call) and
+/// never feeds lf/sf, pointer-value stores, returns, or other CrypDom calls.
+bool argOnlyPlainDataUses(const Argument *Arg) {
+  SmallVector<const Value *, 16> WL;
+  SmallPtrSet<const Value *, 16> Vis;
+  WL.push_back(Arg);
+  Vis.insert(Arg);
+  while (!WL.empty()) {
+    const Value *V = WL.pop_back_val();
+    for (const Use &U : V->uses()) {
+      const auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I || isa<DbgInfoIntrinsic>(I))
+        continue;
+      if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) ||
+          isa<AddrSpaceCastInst>(I)) {
+        if (Vis.insert(I).second)
+          WL.push_back(I);
+      } else if (isa<LoadInst>(I) || isa<ICmpInst>(I)) {
+        continue;
+      } else if (isa<StoreInst>(I)) {
+        if (U.getOperandNo() != StoreInst::getPointerOperandIndex())
+          return false;
+      } else if (const auto *II = dyn_cast<IntrinsicInst>(I)) {
+        Intrinsic::ID IID = II->getIntrinsicID();
+        if (IID == Intrinsic::memcpy || IID == Intrinsic::memmove ||
+            IID == Intrinsic::memset || IID == Intrinsic::memcpy_inline ||
+            IID == Intrinsic::memset_inline ||
+            IID == Intrinsic::lifetime_start ||
+            IID == Intrinsic::lifetime_end)
+          continue;
+        return false;
+      } else if (const auto *CB = dyn_cast<CallBase>(I)) {
+        const Function *Callee = CB->getCalledFunction();
+        if (CB->hasFnAttr("crypdom-raw-call") ||
+            (Callee && Callee->hasFnAttribute("crypdom-raw")))
+          continue;
+        return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /// Return true if GlobalVariable GV requires a CrypDom OID (.crypdom_got)
 /// inside Function F. Ordinary non-pointer data globals and read-only string
 /// literals that are only accessed via plain loads/stores/memops or passed to
-/// external __raw/libc functions do NOT need .crypdom_got indirection.
+/// external __raw/libc functions (or defined same-TU helpers with plain uses)
+/// do NOT need .crypdom_got indirection.
 bool globalNeedsGotInFunction(GlobalVariable *GV, Function &F,
                               const DominatorTree &DT) {
   SmallVector<Value *, 16> Worklist;
@@ -488,6 +535,13 @@ bool globalNeedsGotInFunction(GlobalVariable *GV, Function &F,
           Function *Callee = CB->getCalledFunction();
           if (CB->hasFnAttr("crypdom-raw-call") ||
               (Callee && Callee->hasFnAttribute("crypdom-raw"))) {
+            continue;
+          }
+          if (Callee && !Callee->isDeclaration() &&
+              !typeContainsPointer(GV->getValueType()) &&
+              U.getOperandNo() < CB->arg_size() &&
+              U.getOperandNo() < Callee->arg_size() &&
+              argOnlyPlainDataUses(Callee->getArg(U.getOperandNo()))) {
             continue;
           }
           return true;
@@ -529,6 +583,13 @@ bool globalNeedsGotInFunction(GlobalVariable *GV, Function &F,
         Function *Callee = CB->getCalledFunction();
         if (CB->hasFnAttr("crypdom-raw-call") ||
             (Callee && Callee->hasFnAttribute("crypdom-raw"))) {
+          continue;
+        }
+        if (Callee && !Callee->isDeclaration() &&
+            !typeContainsPointer(GV->getValueType()) &&
+            U.getOperandNo() < CB->arg_size() &&
+            U.getOperandNo() < Callee->arg_size() &&
+            argOnlyPlainDataUses(Callee->getArg(U.getOperandNo()))) {
           continue;
         }
         return true;

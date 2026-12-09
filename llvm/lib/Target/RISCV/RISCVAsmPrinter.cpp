@@ -325,14 +325,17 @@ void RISCVAsmPrinter::emitInstruction(const MachineInstr *MI) {
   case RISCV::PseudoCD_SWITCHS_DIR: {
     const MachineOperand &CalleeMO = MI->getOperand(0);
     MCSymbol *Sym = nullptr;
-    bool UseGot = true;
+    bool UseGot = false;
     if (CalleeMO.isGlobal()) {
       const GlobalValue *GV = CalleeMO.getGlobal();
       Sym = getSymbol(GV);
-      UseGot = GV->isDeclaration();
+      // In non-PIE executables, PC-relative auipc+addi resolves to the
+      // standard <func@plt> stub (fairly matching baseline calls without
+      // bypassing PLT). Only PIC/PIE external declarations use GOT indirection.
+      UseGot = TM.isPositionIndependent() && GV->isDeclaration();
     } else if (CalleeMO.isSymbol()) {
       Sym = GetExternalSymbolSymbol(CalleeMO.getSymbolName());
-      UseGot = true;
+      UseGot = TM.isPositionIndependent();
     }
     assert(Sym && "PseudoCD_SWITCHS_DIR missing target symbol");
     MCSymbol *AuipcLbl = OutContext.createTempSymbol("cd_sw_", true);
