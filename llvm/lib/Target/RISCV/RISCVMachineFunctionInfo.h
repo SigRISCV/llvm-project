@@ -105,6 +105,7 @@ private:
   DenseMap<int, CrypDomRegClass> CrypDomSpillSlotClass;
   bool CrypDomUseCS = false;
   bool CrypDomNeedFrameOid = false;
+  bool CrypDomNeedSavedSP = false;
   bool CrypDomHasRA = false;
   uint8_t CrypDomSCount = 0;
   int64_t CrypDomCSOffset = 0;
@@ -318,19 +319,30 @@ public:
     return false;
   }
 
+  /// True if MF needs a dedicated SavedSPReg (s0/s1/s2) to preserve caller's
+  /// (sp, V, OID) across `setoid sp, sp`. `main` is invoked from __raw CRT
+  /// (SR[sp].V == 0) and exits back to CRT, so freeing s0 in `main` reduces
+  /// register pressure in top-level benchmark loops.
+  static bool needsCrypDomSavedSP(const MachineFunction &MF) {
+    return needsCrypDomFrameOid(MF) && MF.getFunction().getName() != "main";
+  }
+
   bool hasCrypDomCalleeSave() const { return CrypDomUseCS; }
   bool hasCrypDomFrameOid() const { return CrypDomNeedFrameOid; }
+  bool hasCrypDomSavedSP() const { return CrypDomNeedSavedSP; }
   bool getCrypDomHasRA() const { return CrypDomHasRA; }
   uint8_t getCrypDomSCount() const { return CrypDomSCount; }
   uint8_t getCrypDomSeq() const {
     return static_cast<uint8_t>((CrypDomHasRA ? 16U : 0U) | (CrypDomSCount & 0xFU));
   }
   int64_t getCrypDomCSOffset() const { return CrypDomCSOffset; }
-  void setCrypDomCalleeSave(bool HasRA, uint8_t SCount, bool NeedFrameOid) {
+  void setCrypDomCalleeSave(bool HasRA, uint8_t SCount, bool NeedFrameOid,
+                            bool NeedSavedSP) {
     CrypDomUseCS = true;
     CrypDomHasRA = HasRA;
     CrypDomSCount = SCount;
     CrypDomNeedFrameOid = NeedFrameOid;
+    CrypDomNeedSavedSP = NeedSavedSP;
   }
   void setCrypDomCSOffset(int64_t Off) { CrypDomCSOffset = Off; }
 };

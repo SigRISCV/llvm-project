@@ -2020,10 +2020,9 @@ void Clang::AddRISCVTargetArgs(const ArgList &Args,
       else
         A->render(Args, CmdArgs);
     }
-    // CrypDom requires PC-relative addressing (auipc) so global addresses
-    // inherit PC_SR rather than lui (V=0).
-    if (!Args.hasArg(options::OPT_mcmodel_EQ))
-      CmdArgs.push_back("-mcmodel=medium");
+    // Only .crypdom_got slots and function addresses need PC-relative auipc
+    // (PC_SR); ordinary data globals use default medlow (lui, V=0) so plain
+    // data addresses never get falsely tagged V=1 on calleesave/calleerestore.
   }
 
   if (!Args.hasFlag(options::OPT_mimplicit_float,

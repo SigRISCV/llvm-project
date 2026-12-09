@@ -9145,6 +9145,22 @@ SDValue RISCVTargetLowering::lowerGlobalAddress(SDValue Op,
   GlobalAddressSDNode *N = cast<GlobalAddressSDNode>(Op);
   assert(N->getOffset() == 0 && "unexpected offset in global node");
   const GlobalValue *GV = N->getGlobal();
+  if (Subtarget.hasVendorXCrypDom() && !isPositionIndependent() &&
+      !GV->hasExternalWeakLinkage() &&
+      getTargetMachine().getCodeModel() == CodeModel::Small) {
+    bool NeedPcSr = isa<Function>(GV);
+    if (const auto *GVar = dyn_cast<GlobalVariable>(GV)) {
+      if (GVar->getSection() == ".crypdom_got" ||
+          GVar->getName().starts_with("__crypdom_got."))
+        NeedPcSr = true;
+    }
+    if (NeedPcSr) {
+      SDLoc DL(N);
+      EVT Ty = getPointerTy(DAG.getDataLayout());
+      SDValue Addr = getTargetNode(N, DL, Ty, DAG, 0);
+      return DAG.getNode(RISCVISD::LLA, DL, Ty, Addr);
+    }
+  }
   return getAddr(N, DAG, GV->isDSOLocal(), GV->hasExternalWeakLinkage());
 }
 

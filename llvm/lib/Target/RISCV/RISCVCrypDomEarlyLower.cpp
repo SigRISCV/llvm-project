@@ -56,6 +56,14 @@ StringRef getCrypDomFidMode(const Module &M) {
   return "role";
 }
 
+StringRef getCrypDomProtectData(const Module &M) {
+  if (auto *MD = M.getModuleFlag("crypdom-protect-data")) {
+    if (auto *S = dyn_cast<MDString>(MD))
+      return S->getString();
+  }
+  return "rand-only";
+}
+
 bool isRawFunction(const Function &F) {
   return F.hasFnAttribute("crypdom-raw");
 }
@@ -228,6 +236,57 @@ bool doesAllocaEscape(AllocaInst *AI) {
       }
       // Any other use (call argument, return, phi, select, ptrtoint, etc.)
       return true;
+    }
+  }
+  return false;
+}
+
+/// True if Type Ty is or recursively contains a pointer type.
+bool typeContainsPointer(const Type *Ty) {
+  if (!Ty)
+    return false;
+  if (Ty->isPointerTy())
+    return true;
+  if (const auto *AT = dyn_cast<ArrayType>(Ty))
+    return typeContainsPointer(AT->getElementType());
+  if (const auto *ST = dyn_cast<StructType>(Ty)) {
+    for (Type *ET : ST->elements())
+      if (typeContainsPointer(ET))
+        return true;
+    return false;
+  }
+  if (const auto *VT = dyn_cast<VectorType>(Ty))
+    return typeContainsPointer(VT->getElementType());
+  return false;
+}
+
+/// True if AllocaInst AI (or derived GEP/bitcast/PHI/select) is directly
+/// accessed via a CrypDom lf.{c,d}/sf.{c,d} intrinsic (e.g. __rand local or
+/// type-punned pointer slot).
+bool allocaUsedByCrypDomMemOp(const AllocaInst *AI) {
+  SmallVector<const Value *, 16> Worklist;
+  SmallPtrSet<const Value *, 16> Visited;
+  Worklist.push_back(AI);
+  Visited.insert(AI);
+  while (!Worklist.empty()) {
+    const Value *V = Worklist.pop_back_val();
+    for (const Use &U : V->uses()) {
+      const User *Usr = U.getUser();
+      if (isa<GetElementPtrInst>(Usr) || isa<BitCastInst>(Usr) ||
+          isa<AddrSpaceCastInst>(Usr) || isa<PHINode>(Usr) ||
+          isa<SelectInst>(Usr)) {
+        if (Visited.insert(Usr).second)
+          Worklist.push_back(Usr);
+        continue;
+      }
+      if (const auto *II = dyn_cast<IntrinsicInst>(Usr)) {
+        Intrinsic::ID IID = II->getIntrinsicID();
+        if (IID == Intrinsic::riscv_crypdom_lf_c ||
+            IID == Intrinsic::riscv_crypdom_lf_d ||
+            IID == Intrinsic::riscv_crypdom_sf_c ||
+            IID == Intrinsic::riscv_crypdom_sf_d)
+          return true;
+      }
     }
   }
   return false;
@@ -716,11 +775,21 @@ static bool runCrypDomLateLower(Module &M) {
     // ------------------------------------------------------------------
     // Step 2: Escaping Stack Alloca SETOID Tagging
     // ------------------------------------------------------------------
+    // Under default protect-data=rand-only, pure non-pointer, non-__rand
+    // allocas (e.g. local int, char[31], double[]) already inherit the
+    // function's per-frame OID via `sp` (which protects against cross-frame
+    // UAF and keeps `calleesave` FID=4 / spill FID=3 cryptographically
+    // isolated), while allocas containing pointers or __rand fields still
+    // receive distinct per-alloca OIDs via `setoid`.
+    bool AllDataProtected = (getCrypDomProtectData(M) != "rand-only");
     SmallVector<AllocaInst *, 8> EscapingAllocas;
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
         if (auto *AI = dyn_cast<AllocaInst>(&I)) {
-          if (doesAllocaEscape(AI))
+          if (doesAllocaEscape(AI) &&
+              (AllDataProtected ||
+               typeContainsPointer(AI->getAllocatedType()) ||
+               allocaUsedByCrypDomMemOp(AI)))
             EscapingAllocas.push_back(AI);
         }
       }

@@ -1059,7 +1059,7 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
   uint64_t ProbeSize = TLI->getStackProbeSize(MF, getStackAlign());
   bool DynAllocation =
       MF.getInfo<RISCVMachineFunctionInfo>()->hasDynamicAllocation();
-  if (RVFI->hasCrypDomCalleeSave() && RVFI->hasCrypDomFrameOid()) {
+  if (RVFI->hasCrypDomCalleeSave() && RVFI->hasCrypDomSavedSP()) {
     const RISCVInstrInfo *TII = STI.getInstrInfo();
     // Save caller's (sp, V_caller, OID_caller) in t3 (X28) before sp changes.
     BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X28)
@@ -1099,7 +1099,7 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
           .addImm(0)
           .setMIFlag(MachineInstr::FrameSetup);
     }
-    if (RVFI->hasCrypDomFrameOid() && !hasFP(MF)) {
+    if (RVFI->hasCrypDomSavedSP() && !hasFP(MF)) {
       // Preserve caller's (sp, V, OID) in s0 (X8).
       BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X8)
           .addReg(RISCV::X28, RegState::Kill)
@@ -1146,7 +1146,7 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
 
     if (NeedsDwarfCFI)
       CFIBuilder.buildDefCFA(FPReg, RVFI->getVarArgsSaveSize());
-    if (RVFI->hasCrypDomCalleeSave() && RVFI->hasCrypDomFrameOid()) {
+    if (RVFI->hasCrypDomCalleeSave() && RVFI->hasCrypDomSavedSP()) {
       // When hasFP, s0 holds fp (and s1 holds bp if hasBP); preserve
       // caller's (sp, V, OID) in s2 (hasBP) or s1 (!hasBP).
       const RISCVInstrInfo *TII = STI.getInstrInfo();
@@ -1434,7 +1434,7 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
 
   if (RVFI->hasCrypDomCalleeSave()) {
     const RISCVInstrInfo *TII = STI.getInstrInfo();
-    if (RVFI->hasCrypDomFrameOid()) {
+    if (RVFI->hasCrypDomSavedSP()) {
       Register SavedSPReg =
           hasBP(MF) ? RISCV::X18 : (hasFP(MF) ? RISCV::X9 : RISCV::X8);
       // Stash caller's (sp, V, OID) in t3 (X28) before CALLEERESTORE overwrites SavedSPReg.
@@ -1461,7 +1461,7 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
           .addImm(0)
           .setMIFlag(MachineInstr::FrameDestroy);
     }
-    if (RVFI->hasCrypDomFrameOid()) {
+    if (RVFI->hasCrypDomSavedSP()) {
       // Atomically restore caller's sp AND caller's ShadowReg (V, OID)!
       BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), SPReg)
           .addReg(RISCV::X28, RegState::Kill)
@@ -1721,16 +1721,16 @@ void RISCVFrameLowering::determineCalleeSaves(MachineFunction &MF,
   // any callee-saved register, use CALLEESAVE/CALLEERESTORE over a contiguous
   // prefix [ra,] s0..sK and reserve SavedSPReg (s0 or s1) for caller_sp.
   if (RISCVMachineFunctionInfo::isCrypDomFunction(MF)) {
-    const MachineFrameInfo &MFI = MF.getFrameInfo();
     bool NeedFrameOid = RISCVMachineFunctionInfo::needsCrypDomFrameOid(MF) ||
                         hasFP(MF) || hasBP(MF);
+    bool NeedSavedSP = NeedFrameOid && MF.getFunction().getName() != "main";
     static const MCPhysReg SRegs[12] = {
         RISCV::X8,  RISCV::X9,  RISCV::X18, RISCV::X19,
         RISCV::X20, RISCV::X21, RISCV::X22, RISCV::X23,
         RISCV::X24, RISCV::X25, RISCV::X26, RISCV::X27};
     bool HasRA = SavedRegs.test(RISCV::X1);
     int MaxSIdx = -1;
-    if (NeedFrameOid) {
+    if (NeedSavedSP) {
       Register SavedSPReg =
           hasBP(MF) ? RISCV::X18 : (hasFP(MF) ? RISCV::X9 : RISCV::X8);
       SavedRegs.set(SavedSPReg);
@@ -1748,7 +1748,7 @@ void RISCVFrameLowering::determineCalleeSaves(MachineFunction &MF,
       for (int I = 0; I <= MaxSIdx; ++I)
         SavedRegs.set(SRegs[I]);
       RVFI->setCrypDomCalleeSave(HasRA, static_cast<uint8_t>(MaxSIdx + 1),
-                                 NeedFrameOid);
+                                 NeedFrameOid, NeedSavedSP);
     }
   }
 
