@@ -306,7 +306,8 @@ public:
     // Entry points potentially invoked directly from __raw CRT/kernel/signal
     // trampolines (where SR[sp].V == 0) MUST run `setoid sp, sp`.
     const Function &F = MF.getFunction();
-    if (F.getName() == "main" || F.hasAddressTaken() || F.hasSection())
+    if (F.getName() == "main" || F.hasFnAttribute("crypdom-raw-entry") ||
+        F.hasSection())
       return true;
     const MachineFrameInfo &MFI = MF.getFrameInfo();
     if (MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken())

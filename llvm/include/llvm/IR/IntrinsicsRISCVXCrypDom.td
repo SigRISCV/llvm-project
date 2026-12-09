@@ -38,8 +38,9 @@ let TargetPrefix = "riscv" in {
                   "", [SDNPMemOperand]>;
   def int_riscv_crypdom_sf_c
       : DefaultAttrsIntrinsic<[], [llvm_ptr_ty, llvm_ptr_ty, llvm_i64_ty],
-                  [IntrArgMemOnly, IntrWriteMem, NoCapture<ArgIndex<1>>,
-                   WriteOnly<ArgIndex<1>>, ImmArg<ArgIndex<2>>],
+                  [IntrArgMemOnly, IntrWriteMem, ReadNone<ArgIndex<0>>,
+                   NoCapture<ArgIndex<1>>, WriteOnly<ArgIndex<1>>,
+                   ImmArg<ArgIndex<2>>],
                   "", [SDNPMemOperand]>;
 
   // Domain allocation / revocation:

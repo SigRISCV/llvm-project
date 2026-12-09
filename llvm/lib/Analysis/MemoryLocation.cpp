@@ -11,6 +11,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsRISCV.h"
 #include "llvm/IR/IntrinsicsARM.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Type.h"
@@ -190,6 +191,16 @@ MemoryLocation MemoryLocation::getForArgument(const CallBase *Call,
 
     switch (II->getIntrinsicID()) {
     default:
+      break;
+    case Intrinsic::riscv_crypdom_lf_c:
+    case Intrinsic::riscv_crypdom_lf_d:
+      if (ArgIdx == 0)
+        return MemoryLocation(Arg, LocationSize::precise(8), AATags);
+      break;
+    case Intrinsic::riscv_crypdom_sf_c:
+    case Intrinsic::riscv_crypdom_sf_d:
+      if (ArgIdx == 1)
+        return MemoryLocation(Arg, LocationSize::precise(8), AATags);
       break;
     case Intrinsic::memset:
     case Intrinsic::memcpy:

@@ -9175,11 +9175,14 @@ SDValue RISCVTargetLowering::lowerGlobalAddress(SDValue Op,
   const GlobalValue *GV = N->getGlobal();
   if (Subtarget.hasVendorXCrypDom() && !isPositionIndependent() &&
       !GV->hasExternalWeakLinkage() &&
-      getTargetMachine().getCodeModel() == CodeModel::Small) {
+      getTargetMachine().getCodeModel() == CodeModel::Small &&
+      RISCVMachineFunctionInfo::isCrypDomFunction(DAG.getMachineFunction())) {
     bool NeedPcSr = isa<Function>(GV);
     if (const auto *GVar = dyn_cast<GlobalVariable>(GV)) {
       if (GVar->getSection() == ".crypdom_got" ||
-          GVar->getName().starts_with("__crypdom_got."))
+          GVar->getName().starts_with("__crypdom_got.") ||
+          GVar->hasAttribute("crypdom-pcrel") ||
+          GVar->getName().contains("MergedGlobals"))
         NeedPcSr = true;
     }
     if (NeedPcSr) {
