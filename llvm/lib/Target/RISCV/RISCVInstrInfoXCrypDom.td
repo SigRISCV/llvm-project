@@ -110,10 +110,10 @@ class CDCallee_ri<bits<3> funct3, string opcodestr>
 
 let Predicates = [HasVendorXCrypDom, IsRV64] in {
 
-def CD_LF_D : CDLoad_ri<0b000, "lf.d">, Sched<[WriteLDD, ReadMemBase]>;
-def CD_LF_C : CDLoad_ri<0b001, "lf.c">, Sched<[WriteLDD, ReadMemBase]>;
-def CD_SF_D : CDStore_rri<0b010, "sf.d">, Sched<[WriteSTD, ReadStoreData, ReadMemBase]>;
-def CD_SF_C : CDStore_rri<0b011, "sf.c">, Sched<[WriteSTD, ReadStoreData, ReadMemBase]>;
+def CD_LF_D : CDLoad_ri<0b000, "lf.d">, Sched<[WriteCrypDomLDD, ReadMemBase]>;
+def CD_LF_C : CDLoad_ri<0b001, "lf.c">, Sched<[WriteCrypDomLDD, ReadMemBase]>;
+def CD_SF_D : CDStore_rri<0b010, "sf.d">, Sched<[WriteCrypDomSTD, ReadStoreData, ReadMemBase]>;
+def CD_SF_C : CDStore_rri<0b011, "sf.c">, Sched<[WriteCrypDomSTD, ReadStoreData, ReadMemBase]>;
 
 let hasSideEffects = 1 in
 def CD_SETOID : CDUnary_r<0b0000000, 0b000, "setoid">,

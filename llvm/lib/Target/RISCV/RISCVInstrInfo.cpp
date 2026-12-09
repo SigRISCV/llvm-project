@@ -61,6 +61,14 @@ static cl::opt<bool> PreferWholeRegisterMove(
     "riscv-prefer-whole-register-move", cl::init(false), cl::Hidden,
     cl::desc("Prefer whole register move for vector registers."));
 
+static cl::opt<unsigned> CrypDomLoadExtraLatency(
+    "riscv-crypdom-load-extra-latency", cl::init(3), cl::Hidden,
+    cl::desc("Extra decrypt latency cycles modeled for CrypDom lf.{c,d}."));
+
+static cl::opt<unsigned> CrypDomStoreLatency(
+    "riscv-crypdom-store-latency", cl::init(3), cl::Hidden,
+    cl::desc("Encrypt latency cycles modeled for CrypDom sf.{c,d}."));
+
 static cl::opt<MachineTraceStrategy> ForceMachineCombinerStrategy(
     "riscv-force-machine-combiner-strategy", cl::Hidden,
     cl::desc("Force machine combiner to use a specific strategy for machine "
@@ -3298,6 +3306,38 @@ bool RISCVInstrInfo::isLdStSafeToPair(const MachineInstr &LdSt,
   return true;
 }
 
+unsigned RISCVInstrInfo::defaultDefLatency(const MCSchedModel &SchedModel,
+                                           const MachineInstr &DefMI) const {
+  switch (DefMI.getOpcode()) {
+  case RISCV::CD_LF_C:
+  case RISCV::CD_LF_D:
+    return SchedModel.LoadLatency + CrypDomLoadExtraLatency;
+  case RISCV::CD_SF_C:
+  case RISCV::CD_SF_D:
+    return CrypDomStoreLatency;
+  default:
+    return TargetInstrInfo::defaultDefLatency(SchedModel, DefMI);
+  }
+}
+
+unsigned RISCVInstrInfo::getInstrLatency(const InstrItineraryData *ItinData,
+                                         const MachineInstr &MI,
+                                         unsigned *PredCost) const {
+  if (!ItinData) {
+    switch (MI.getOpcode()) {
+    case RISCV::CD_LF_C:
+    case RISCV::CD_LF_D:
+      return 2 + CrypDomLoadExtraLatency;
+    case RISCV::CD_SF_C:
+    case RISCV::CD_SF_D:
+      return CrypDomStoreLatency;
+    default:
+      break;
+    }
+  }
+  return TargetInstrInfo::getInstrLatency(ItinData, MI, PredCost);
+}
+
 bool RISCVInstrInfo::getMemOperandsWithOffsetWidth(
     const MachineInstr &LdSt, SmallVectorImpl<const MachineOperand *> &BaseOps,
     int64_t &Offset, bool &OffsetIsScalable, LocationSize &Width,
@@ -3330,6 +3370,10 @@ bool RISCVInstrInfo::getMemOperandsWithOffsetWidth(
   case RISCV::SD:
   case RISCV::SD_RV32:
   case RISCV::FSD:
+  case RISCV::CD_LF_C:
+  case RISCV::CD_LF_D:
+  case RISCV::CD_SF_C:
+  case RISCV::CD_SF_D:
     break;
   default:
     return false;
@@ -3415,10 +3459,12 @@ bool RISCVInstrInfo::getMemOperandWithOffsetWidth(
   if (!LdSt.mayLoadOrStore())
     return false;
 
-  // Here we assume the standard RISC-V ISA, which uses a base+offset
-  // addressing mode. You'll need to relax these conditions to support custom
-  // load/store instructions.
-  if (LdSt.getNumExplicitOperands() != 3)
+  // Standard RISC-V scalar loads/stores have 3 explicit operands (val, base,
+  // offset); CrypDom lf/sf have a 4th explicit operand (FID) after offset.
+  unsigned Opc = LdSt.getOpcode();
+  bool IsCrypDomMem = (Opc == RISCV::CD_LF_C || Opc == RISCV::CD_LF_D ||
+                       Opc == RISCV::CD_SF_C || Opc == RISCV::CD_SF_D);
+  if (LdSt.getNumExplicitOperands() != (IsCrypDomMem ? 4U : 3U))
     return false;
   if ((!LdSt.getOperand(1).isReg() && !LdSt.getOperand(1).isFI()) ||
       !LdSt.getOperand(2).isImm())

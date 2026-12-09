@@ -400,7 +400,9 @@ bool lowerCrypDomMemOps(Module &M) {
         Type *ValTy = LI->getType();
         Value *Res = nullptr;
         if (FormR != 0) {
-          Res = B.CreateCall(LfCFn, {Ptr, FidVal}, LI->getName());
+          CallInst *CI = B.CreateCall(LfCFn, {Ptr, FidVal}, LI->getName());
+          CI->setAAMetadata(LI->getAAMetadata());
+          Res = CI;
           if (ValTy != PtrTy) {
             if (ValTy->isIntegerTy(64))
               Res = B.CreatePtrToInt(Res, ValTy);
@@ -408,7 +410,9 @@ bool lowerCrypDomMemOps(Module &M) {
               Res = B.CreateBitCast(Res, ValTy);
           }
         } else {
-          Res = B.CreateCall(LfDFn, {Ptr, FidVal}, LI->getName());
+          CallInst *CI = B.CreateCall(LfDFn, {Ptr, FidVal}, LI->getName());
+          CI->setAAMetadata(LI->getAAMetadata());
+          Res = CI;
           if (ValTy != I64Ty) {
             if (ValTy->isPointerTy())
               Res = B.CreateIntToPtr(Res, ValTy);
@@ -428,7 +432,8 @@ bool lowerCrypDomMemOps(Module &M) {
             else
               Val = B.CreateBitCast(Val, PtrTy);
           }
-          B.CreateCall(SfCFn, {Val, Ptr, FidVal});
+          CallInst *CI = B.CreateCall(SfCFn, {Val, Ptr, FidVal});
+          CI->setAAMetadata(SI->getAAMetadata());
         } else {
           if (Val->getType() != I64Ty) {
             if (Val->getType()->isPointerTy())
@@ -436,7 +441,8 @@ bool lowerCrypDomMemOps(Module &M) {
             else
               Val = B.CreateBitCast(Val, I64Ty);
           }
-          B.CreateCall(SfDFn, {Val, Ptr, FidVal});
+          CallInst *CI = B.CreateCall(SfDFn, {Val, Ptr, FidVal});
+          CI->setAAMetadata(SI->getAAMetadata());
         }
         SI->eraseFromParent();
       }

@@ -70,10 +70,14 @@ multiclass SCR_BasicMemory<ProcResourceKind LSU, int LoadStoreLatency> {
     def : WriteRes<WriteSTH, [LSU]>;
     def : WriteRes<WriteSTW, [LSU]>;
     def : WriteRes<WriteSTD, [LSU]>;
+    let Latency = 3 in
+    def : WriteRes<WriteCrypDomSTD, [LSU]>;
     def : WriteRes<WriteLDB, [LSU]>;
     def : WriteRes<WriteLDH, [LSU]>;
     def : WriteRes<WriteLDW, [LSU]>;
     def : WriteRes<WriteLDD, [LSU]>;
+    let Latency = 6 in
+    def : WriteRes<WriteCrypDomLDD, [LSU]>;
   }
 }
 

@@ -104,12 +104,16 @@ let Latency = 4 in {
   def : WriteRes<WriteLDW, [GenericOOOLSU]>;
   def : WriteRes<WriteLDD, [GenericOOOLSU]>;
 }
+let Latency = 6 in
+def : WriteRes<WriteCrypDomLDD, [GenericOOOLSU]>;
 
 // Store
 def : WriteRes<WriteSTB, [GenericOOOLSU]>;
 def : WriteRes<WriteSTH, [GenericOOOLSU]>;
 def : WriteRes<WriteSTW, [GenericOOOLSU]>;
 def : WriteRes<WriteSTD, [GenericOOOLSU]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [GenericOOOLSU]>;
 
 //===----------------------------------------------------------------------===//
 // Atomic

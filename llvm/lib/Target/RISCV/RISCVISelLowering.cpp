@@ -1923,6 +1923,34 @@ bool RISCVTargetLowering::getTgtMemIntrinsic(IntrinsicInfo &Info,
   switch (Intrinsic) {
   default:
     return false;
+  case Intrinsic::riscv_crypdom_lf_d:
+  case Intrinsic::riscv_crypdom_lf_c: {
+    Info.opc = ISD::INTRINSIC_W_CHAIN;
+    Info.memVT = MVT::i64;
+    const Value *PtrV = I.getArgOperand(0);
+    Info.ptrVal = PtrV;
+    Info.offset = 0;
+    Info.size = 8;
+    Info.align = Align(8);
+    Info.flags |= MachineMemOperand::MOLoad;
+    if (auto *GV = dyn_cast<GlobalVariable>(PtrV->stripPointerCasts())) {
+      if (GV->getSection() == ".crypdom_got")
+        Info.flags |= MachineMemOperand::MOInvariant |
+                      MachineMemOperand::MODereferenceable;
+    }
+    return true;
+  }
+  case Intrinsic::riscv_crypdom_sf_d:
+  case Intrinsic::riscv_crypdom_sf_c: {
+    Info.opc = ISD::INTRINSIC_VOID;
+    Info.memVT = MVT::i64;
+    Info.ptrVal = I.getArgOperand(1);
+    Info.offset = 0;
+    Info.size = 8;
+    Info.align = Align(8);
+    Info.flags |= MachineMemOperand::MOStore;
+    return true;
+  }
   case Intrinsic::riscv_masked_atomicrmw_xchg:
   case Intrinsic::riscv_masked_atomicrmw_add:
   case Intrinsic::riscv_masked_atomicrmw_sub:

@@ -239,6 +239,8 @@ let Latency = 4 in {
   def : WriteRes<WriteSTH, [SMX60_LS]>;
   def : WriteRes<WriteSTW, [SMX60_LS]>;
   def : WriteRes<WriteSTD, [SMX60_LS]>;
+  let Latency = 3 in
+  def : WriteRes<WriteCrypDomSTD, [SMX60_LS]>;
   def : WriteRes<WriteFST16, [SMX60_LS]>;
   def : WriteRes<WriteFST32, [SMX60_LS]>;
   def : WriteRes<WriteFST64, [SMX60_LS]>;
@@ -247,6 +249,8 @@ let Latency = 4 in {
   def : WriteRes<WriteLDH, [SMX60_LS]>;
   def : WriteRes<WriteLDW, [SMX60_LS]>;
   def : WriteRes<WriteLDD, [SMX60_LS]>;
+  let Latency = 6 in
+  def : WriteRes<WriteCrypDomLDD, [SMX60_LS]>;
   def : WriteRes<WriteFLD16, [SMX60_LS]>;
   def : WriteRes<WriteFLD32, [SMX60_LS]>;
   def : WriteRes<WriteFLD64, [SMX60_LS]>;

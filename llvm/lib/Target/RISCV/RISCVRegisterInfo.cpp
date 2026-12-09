@@ -144,9 +144,8 @@ BitVector RISCVRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
     markSuperRegs(Reserved, RISCV::X8_H); // fp
   // CrypDom: reserve SavedSPReg (s2 if hasBP, s1 if hasFP, s0 otherwise)
   // to preserve caller's (sp, V, OID) across SETOID sp, sp.
-  if (RISCVMachineFunctionInfo::needsCrypDomSavedSP(MF) ||
+  if (RISCVMachineFunctionInfo::needsCrypDomFrameOid(MF) ||
       (RISCVMachineFunctionInfo::isCrypDomFunction(MF) &&
-       MF.getFunction().getName() != "main" &&
        (TFI->hasFP(MF) || TFI->hasBP(MF)))) {
     if (TFI->hasBP(MF))
       markSuperRegs(Reserved, RISCV::X18_H); // s2

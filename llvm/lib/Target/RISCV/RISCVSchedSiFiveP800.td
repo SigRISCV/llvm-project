@@ -191,6 +191,8 @@ def : WriteRes<WriteSTB, [SiFiveP800LDST]>;
 def : WriteRes<WriteSTH, [SiFiveP800LDST]>;
 def : WriteRes<WriteSTW, [SiFiveP800LDST]>;
 def : WriteRes<WriteSTD, [SiFiveP800LDST]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [SiFiveP800LDST]>;
 def : WriteRes<WriteFST16, [SiFiveP800LDST]>;
 def : WriteRes<WriteFST32, [SiFiveP800LDST]>;
 def : WriteRes<WriteFST64, [SiFiveP800LDST]>;
@@ -200,6 +202,8 @@ def : WriteRes<WriteLDB, [SiFiveP800Load]>;
 def : WriteRes<WriteLDH, [SiFiveP800Load]>;
 def : WriteRes<WriteLDW, [SiFiveP800Load]>;
 def : WriteRes<WriteLDD, [SiFiveP800Load]>;
+let Latency = 7 in
+def : WriteRes<WriteCrypDomLDD, [SiFiveP800Load]>;
 }
 
 let Latency = 5 in {

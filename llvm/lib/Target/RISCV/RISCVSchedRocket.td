@@ -92,6 +92,8 @@ def : WriteRes<WriteSTB, [RocketUnitMem]>;
 def : WriteRes<WriteSTH, [RocketUnitMem]>;
 def : WriteRes<WriteSTW, [RocketUnitMem]>;
 def : WriteRes<WriteSTD, [RocketUnitMem]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [RocketUnitMem]>;
 def : WriteRes<WriteFST32, [RocketUnitMem]>;
 def : WriteRes<WriteFST64, [RocketUnitMem]>;
 
@@ -103,6 +105,8 @@ def : WriteRes<WriteLDH, [RocketUnitMem]>;
 let Latency = 2 in {
 def : WriteRes<WriteLDW, [RocketUnitMem]>;
 def : WriteRes<WriteLDD, [RocketUnitMem]>;
+let Latency = 5 in
+def : WriteRes<WriteCrypDomLDD, [RocketUnitMem]>;
 def : WriteRes<WriteFLD32, [RocketUnitMem]>;
 def : WriteRes<WriteFLD64, [RocketUnitMem]>;
 

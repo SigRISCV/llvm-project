@@ -77,6 +77,8 @@ def : WriteRes<WriteLDB, [p8700IssueLSU]>;
 def : WriteRes<WriteLDH, [p8700IssueLSU]>;
 def : WriteRes<WriteLDW, [p8700IssueLSU]>;
 def : WriteRes<WriteLDD, [p8700IssueLSU]>;
+let Latency = 7 in
+def : WriteRes<WriteCrypDomLDD, [p8700IssueLSU]>;
 
 def : WriteRes<WriteAtomicW, [p8700IssueLSU]>;
 def : WriteRes<WriteAtomicD, [p8700IssueLSU]>;
@@ -94,6 +96,8 @@ def : WriteRes<WriteSTB, [p8700IssueLSU]>;
 def : WriteRes<WriteSTH, [p8700IssueLSU]>;
 def : WriteRes<WriteSTW, [p8700IssueLSU]>;
 def : WriteRes<WriteSTD, [p8700IssueLSU]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [p8700IssueLSU]>;
 
 def : WriteRes<WriteAtomicSTW, [p8700IssueLSU]>;
 def : WriteRes<WriteAtomicSTD, [p8700IssueLSU]>;

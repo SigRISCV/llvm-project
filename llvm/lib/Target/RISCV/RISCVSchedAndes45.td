@@ -93,6 +93,8 @@ def : WriteRes<WriteFLD16, [Andes45LSU]>;
 let Latency = 3 in {
 def : WriteRes<WriteLDW, [Andes45LSU]>;
 def : WriteRes<WriteLDD, [Andes45LSU]>;
+let Latency = 6 in
+def : WriteRes<WriteCrypDomLDD, [Andes45LSU]>;
 def : WriteRes<WriteFLD32, [Andes45LSU]>;
 def : WriteRes<WriteFLD64, [Andes45LSU]>;
 }
@@ -102,6 +104,8 @@ def : WriteRes<WriteSTB, [Andes45LSU]>;
 def : WriteRes<WriteSTH, [Andes45LSU]>;
 def : WriteRes<WriteSTW, [Andes45LSU]>;
 def : WriteRes<WriteSTD, [Andes45LSU]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [Andes45LSU]>;
 def : WriteRes<WriteFST16, [Andes45LSU]>;
 def : WriteRes<WriteFST32, [Andes45LSU]>;
 def : WriteRes<WriteFST64, [Andes45LSU]>;

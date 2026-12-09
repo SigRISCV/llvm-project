@@ -431,6 +431,8 @@ def : WriteRes<WriteSTB, [SiFiveP600LDST]>;
 def : WriteRes<WriteSTH, [SiFiveP600LDST]>;
 def : WriteRes<WriteSTW, [SiFiveP600LDST]>;
 def : WriteRes<WriteSTD, [SiFiveP600LDST]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [SiFiveP600LDST]>;
 def : WriteRes<WriteFST16, [SiFiveP600LDST]>;
 def : WriteRes<WriteFST32, [SiFiveP600LDST]>;
 def : WriteRes<WriteFST64, [SiFiveP600LDST]>;
@@ -442,6 +444,8 @@ def : WriteRes<WriteLDH, [SiFiveP600LDST]>;
 let Latency = 4 in {
 def : WriteRes<WriteLDW, [SiFiveP600LDST]>;
 def : WriteRes<WriteLDD, [SiFiveP600LDST]>;
+let Latency = 7 in
+def : WriteRes<WriteCrypDomLDD, [SiFiveP600LDST]>;
 }
 
 let Latency = 5 in {

@@ -70,10 +70,14 @@ def : WriteRes<WriteSTB, [SCR1_LSU]>;
 def : WriteRes<WriteSTH, [SCR1_LSU]>;
 def : WriteRes<WriteSTW, [SCR1_LSU]>;
 def : WriteRes<WriteSTD, [SCR1_LSU]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [SCR1_LSU]>;
 def : WriteRes<WriteLDB, [SCR1_LSU]>;
 def : WriteRes<WriteLDH, [SCR1_LSU]>;
 def : WriteRes<WriteLDW, [SCR1_LSU]>;
 def : WriteRes<WriteLDD, [SCR1_LSU]>;
+let Latency = 5 in
+def : WriteRes<WriteCrypDomLDD, [SCR1_LSU]>;
 }
 
 // Others

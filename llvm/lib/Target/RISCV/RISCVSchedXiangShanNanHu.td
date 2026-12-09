@@ -122,6 +122,8 @@ def : WriteRes<WriteSTB, [XS2ST]>;
 def : WriteRes<WriteSTH, [XS2ST]>;
 def : WriteRes<WriteSTW, [XS2ST]>;
 def : WriteRes<WriteSTD, [XS2ST]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [XS2ST]>;
 def : WriteRes<WriteFST32, [XS2ST]>;
 def : WriteRes<WriteFST64, [XS2ST]>;
 def : WriteRes<WriteAtomicSTW, [XS2ST]>;
@@ -132,6 +134,8 @@ def : WriteRes<WriteLDB, [XS2LD]>;
 def : WriteRes<WriteLDH, [XS2LD]>;
 def : WriteRes<WriteLDW, [XS2LD]>;
 def : WriteRes<WriteLDD, [XS2LD]>;
+let Latency = 7 in
+def : WriteRes<WriteCrypDomLDD, [XS2LD]>;
 
 def : WriteRes<WriteAtomicW, [XS2LD]>;
 def : WriteRes<WriteAtomicD, [XS2LD]>;

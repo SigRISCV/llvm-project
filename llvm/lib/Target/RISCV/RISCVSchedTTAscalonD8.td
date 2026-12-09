@@ -105,6 +105,8 @@ def : WriteRes<WriteSTB, [AscalonLS]>;
 def : WriteRes<WriteSTH, [AscalonLS]>;
 def : WriteRes<WriteSTW, [AscalonLS]>;
 def : WriteRes<WriteSTD, [AscalonLS]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [AscalonLS]>;
 def : WriteRes<WriteFST16, [AscalonLS]>;
 def : WriteRes<WriteFST32, [AscalonLS]>;
 def : WriteRes<WriteFST64, [AscalonLS]>;
@@ -114,6 +116,8 @@ def : WriteRes<WriteLDB, [AscalonLS]>;
 def : WriteRes<WriteLDH, [AscalonLS]>;
 def : WriteRes<WriteLDW, [AscalonLS]>;
 def : WriteRes<WriteLDD, [AscalonLS]>;
+let Latency = 7 in
+def : WriteRes<WriteCrypDomLDD, [AscalonLS]>;
 def : WriteRes<WriteFLD16, [AscalonLS]>;
 def : WriteRes<WriteFLD32, [AscalonLS]>;
 def : WriteRes<WriteFLD64, [AscalonLS]>;

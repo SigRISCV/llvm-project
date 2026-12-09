@@ -415,6 +415,8 @@ multiclass SiFive7WriteResBase<int VLEN,
   def : WriteRes<WriteSTH, [PipeA]>;
   def : WriteRes<WriteSTW, [PipeA]>;
   def : WriteRes<WriteSTD, [PipeA]>;
+  let Latency = 3 in
+  def : WriteRes<WriteCrypDomSTD, [PipeA]>;
   def : WriteRes<WriteFST16, [PipeA]>;
   def : WriteRes<WriteFST32, [PipeA]>;
   def : WriteRes<WriteFST64, [PipeA]>;
@@ -424,6 +426,8 @@ multiclass SiFive7WriteResBase<int VLEN,
     def : WriteRes<WriteLDH, [PipeA]>;
     def : WriteRes<WriteLDW, [PipeA]>;
     def : WriteRes<WriteLDD, [PipeA]>;
+    let Latency = 6 in
+    def : WriteRes<WriteCrypDomLDD, [PipeA]>;
 
     def : WriteRes<WriteFLD16, [PipeA]>;
     def : WriteRes<WriteFLD32, [PipeA]>;

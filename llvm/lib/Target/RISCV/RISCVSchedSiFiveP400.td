@@ -257,6 +257,8 @@ def : WriteRes<WriteSTB, [SiFiveP400Store]>;
 def : WriteRes<WriteSTH, [SiFiveP400Store]>;
 def : WriteRes<WriteSTW, [SiFiveP400Store]>;
 def : WriteRes<WriteSTD, [SiFiveP400Store]>;
+let Latency = 3 in
+def : WriteRes<WriteCrypDomSTD, [SiFiveP400Store]>;
 def : WriteRes<WriteFST16, [SiFiveP400Store]>;
 def : WriteRes<WriteFST32, [SiFiveP400Store]>;
 def : WriteRes<WriteFST64, [SiFiveP400Store]>;
@@ -268,6 +270,8 @@ def : WriteRes<WriteLDH, [SiFiveP400Load]>;
 let Latency = 4 in {
 def : WriteRes<WriteLDW, [SiFiveP400Load]>;
 def : WriteRes<WriteLDD, [SiFiveP400Load]>;
+let Latency = 7 in
+def : WriteRes<WriteCrypDomLDD, [SiFiveP400Load]>;
 }
 
 let Latency = 5 in {
