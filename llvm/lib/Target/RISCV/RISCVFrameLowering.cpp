@@ -1059,10 +1059,52 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
   uint64_t ProbeSize = TLI->getStackProbeSize(MF, getStackAlign());
   bool DynAllocation =
       MF.getInfo<RISCVMachineFunctionInfo>()->hasDynamicAllocation();
+  if (RVFI->hasCrypDomCalleeSave()) {
+    const RISCVInstrInfo *TII = STI.getInstrInfo();
+    // Save caller's (sp, V_caller, OID_caller) in t3 (X28) before sp changes.
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X28)
+        .addReg(SPReg)
+        .addImm(0)
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+
   if (StackSize != 0)
     allocateStack(MBB, MBBI, MF, StackSize, RealStackSize, NeedsDwarfCFI,
                   NeedProbe, ProbeSize, DynAllocation,
                   MachineInstr::FrameSetup);
+
+  if (RVFI->hasCrypDomCalleeSave()) {
+    const RISCVInstrInfo *TII = STI.getInstrInfo();
+    // Mint fresh per-frame OID for this stack frame.
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_SETOID), SPReg)
+        .addReg(SPReg)
+        .setMIFlag(MachineInstr::FrameSetup);
+    int64_t CSOff = static_cast<int64_t>(RealStackSize) + RVFI->getCrypDomCSOffset();
+    unsigned Seq = RVFI->getCrypDomSeq();
+    if (isInt<12>(CSOff) && (CSOff & 7) == 0 && CSOff <= 2040) {
+      BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
+          .addImm(Seq)
+          .addReg(SPReg)
+          .addImm(CSOff)
+          .setMIFlag(MachineInstr::FrameSetup);
+    } else {
+      RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
+                    StackOffset::getFixed(CSOff), MachineInstr::FrameSetup,
+                    Align(8));
+      BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
+          .addImm(Seq)
+          .addReg(RISCV::X6, RegState::Kill)
+          .addImm(0)
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
+    if (!hasFP(MF)) {
+      // Preserve caller's (sp, V, OID) in s0 (X8).
+      BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X8)
+          .addReg(RISCV::X28, RegState::Kill)
+          .addImm(0)
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
+  }
 
   // Save SiFive CLIC CSRs into Stack
   emitSiFiveCLICPreemptibleSaves(MF, MBB, MBBI, DL);
@@ -1102,6 +1144,16 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
 
     if (NeedsDwarfCFI)
       CFIBuilder.buildDefCFA(FPReg, RVFI->getVarArgsSaveSize());
+    if (RVFI->hasCrypDomCalleeSave()) {
+      // When hasFP, s0 holds fp (and s1 holds bp if hasBP); preserve
+      // caller's (sp, V, OID) in s2 (hasBP) or s1 (!hasBP).
+      const RISCVInstrInfo *TII = STI.getInstrInfo();
+      Register SavedSPReg = hasBP(MF) ? RISCV::X18 : RISCV::X9;
+      BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), SavedSPReg)
+          .addReg(RISCV::X28, RegState::Kill)
+          .addImm(0)
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
   }
 
   uint64_t SecondSPAdjustAmount = 0;
@@ -1153,6 +1205,15 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
             .addReg(SPReg)
             .addImm(-(int)MaxAlignment.value())
             .setMIFlag(MachineInstr::FrameSetup);
+        if (RVFI->hasCrypDomCalleeSave()) {
+          // Re-attach OID_foo from FPReg (s0) after bitwise ANDI cleared SR[sp].
+          BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_RSTOID), RISCV::X5)
+              .addReg(FPReg).setMIFlag(MachineInstr::FrameSetup);
+          BuildMI(MBB, MBBI, DL, TII->get(RISCV::SUB), RISCV::X5)
+              .addReg(SPReg).addReg(RISCV::X5).setMIFlag(MachineInstr::FrameSetup);
+          BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADD), SPReg)
+              .addReg(FPReg).addReg(RISCV::X5).setMIFlag(MachineInstr::FrameSetup);
+        }
       } else {
         unsigned ShiftAmount = Log2(MaxAlignment);
         Register VR =
@@ -1369,10 +1430,39 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
 
   emitSiFiveCLICPreemptibleRestores(MF, MBB, MBBI, DL);
 
-  // Deallocate stack if StackSize isn't a zero yet. If this is a QCI interrupt
-  // function, there will be a leftover offset which is deallocated by
-  // `QC.C.MILEAVERET`, otherwise getQCIInterruptStackSize() will be 0.
-  if (StackSize != 0)
+  if (RVFI->hasCrypDomCalleeSave()) {
+    const RISCVInstrInfo *TII = STI.getInstrInfo();
+    Register SavedSPReg =
+        hasBP(MF) ? RISCV::X18 : (hasFP(MF) ? RISCV::X9 : RISCV::X8);
+    // Stash caller's (sp, V, OID) in t3 (X28) before CALLEERESTORE overwrites SavedSPReg.
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X28)
+        .addReg(SavedSPReg)
+        .addImm(0)
+        .setMIFlag(MachineInstr::FrameDestroy);
+    int64_t CSOff = static_cast<int64_t>(RealStackSize) + RVFI->getCrypDomCSOffset();
+    unsigned Seq = RVFI->getCrypDomSeq();
+    if (isInt<12>(CSOff) && (CSOff & 7) == 0 && CSOff <= 2040) {
+      BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
+          .addImm(Seq)
+          .addReg(SPReg)
+          .addImm(CSOff)
+          .setMIFlag(MachineInstr::FrameDestroy);
+    } else {
+      RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
+                    StackOffset::getFixed(CSOff), MachineInstr::FrameDestroy,
+                    Align(8));
+      BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
+          .addImm(Seq)
+          .addReg(RISCV::X6, RegState::Kill)
+          .addImm(0)
+          .setMIFlag(MachineInstr::FrameDestroy);
+    }
+    // Atomically restore caller's sp AND caller's ShadowReg (V, OID)!
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), SPReg)
+        .addReg(RISCV::X28, RegState::Kill)
+        .addImm(0)
+        .setMIFlag(MachineInstr::FrameDestroy);
+  } else if (StackSize != 0)
     deallocateStack(MF, MBB, MBBI, DL, StackSize,
                     RVFI->getQCIInterruptStackSize());
 
@@ -1617,6 +1707,39 @@ void RISCVFrameLowering::determineCalleeSaves(MachineFunction &MF,
   auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
   if (RVFI->isPushable(MF) && SavedRegs.test(RISCV::X26))
     SavedRegs.set(RISCV::X27);
+
+  // CrypDom: whenever a CrypDom function allocates any stack frame or saves
+  // any callee-saved register, use CALLEESAVE/CALLEERESTORE over a contiguous
+  // prefix [ra,] s0..sK and reserve SavedSPReg (s0 or s1) for caller_sp.
+  if (RISCVMachineFunctionInfo::isCrypDomFunction(MF)) {
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    bool NeedFrame = MFI.hasCalls() || MFI.hasVarSizedObjects() ||
+                     MFI.isFrameAddressTaken() || MFI.getNumObjects() > 0 ||
+                     !SavedRegs.none() || hasFP(MF) ||
+                     RVFI->getVarArgsSaveSize() > 0 || MFI.adjustsStack();
+    if (NeedFrame) {
+      static const MCPhysReg SRegs[12] = {
+          RISCV::X8,  RISCV::X9,  RISCV::X18, RISCV::X19,
+          RISCV::X20, RISCV::X21, RISCV::X22, RISCV::X23,
+          RISCV::X24, RISCV::X25, RISCV::X26, RISCV::X27};
+      Register SavedSPReg =
+          hasBP(MF) ? RISCV::X18 : (hasFP(MF) ? RISCV::X9 : RISCV::X8);
+      SavedRegs.set(SavedSPReg);
+      if (hasFP(MF))
+        SavedRegs.set(RISCV::X8);
+      if (hasBP(MF))
+        SavedRegs.set(RISCV::X9);
+      int MaxSIdx = hasBP(MF) ? 2 : (hasFP(MF) ? 1 : 0);
+      for (int I = 0; I < 12; ++I) {
+        if (SavedRegs.test(SRegs[I]))
+          MaxSIdx = I;
+      }
+      for (int I = 0; I <= MaxSIdx; ++I)
+        SavedRegs.set(SRegs[I]);
+      RVFI->setCrypDomCalleeSave(SavedRegs.test(RISCV::X1),
+                                 static_cast<uint8_t>(MaxSIdx + 1));
+    }
+  }
 
   // SiFive Preemptible Interrupt Handlers need additional frame entries
   createSiFivePreemptibleInterruptFrameEntries(MF, *RVFI);
@@ -1932,7 +2055,7 @@ RISCVFrameLowering::getFirstSPAdjustAmount(const MachineFunction &MF) const {
   // Disable SplitSPAdjust if save-restore libcall, push/pop or QCI interrupts
   // are used. The callee-saved registers will be pushed by the save-restore
   // libcalls, so we don't have to split the SP adjustment in this case.
-  if (RVFI->getReservedSpillsSize())
+  if (RVFI->getReservedSpillsSize() || RVFI->hasCrypDomCalleeSave())
     return 0;
 
   // Return the FirstSPAdjustAmount if the StackSize can not fit in a signed
@@ -2031,7 +2154,40 @@ bool RISCVFrameLowering::assignCalleeSavedSpillSlots(
   MachineFrameInfo &MFI = MF.getFrameInfo();
   const TargetRegisterInfo *RegInfo = MF.getSubtarget().getRegisterInfo();
 
+  if (RVFI->hasCrypDomCalleeSave()) {
+    const bool HasRA = RVFI->getCrypDomHasRA();
+    const unsigned SCount = RVFI->getCrypDomSCount();
+    const unsigned N = (HasRA ? 1U : 0U) + SCount;
+    int64_t TopOff = -static_cast<int64_t>(RVFI->getVarArgsSaveSize());
+    int64_t VMapOff = TopOff - 8 * static_cast<int64_t>(N + 1);
+    RVFI->setCrypDomCSOffset(VMapOff);
+    // Covering fixed object for vmap + [ra,] s0..s{SCount-1}
+    MFI.CreateFixedSpillStackObject(8 * (N + 1), VMapOff);
+    auto GetCrypDomK = [&](MCRegister R) -> int {
+      if (R == RISCV::X1)
+        return HasRA ? 0 : -1;
+      int SIdx = -1;
+      if (R == RISCV::X8) SIdx = 0;
+      else if (R == RISCV::X9) SIdx = 1;
+      else if (R >= RISCV::X18 && R <= RISCV::X27) SIdx = 2 + (R - RISCV::X18);
+      if (SIdx >= 0 && static_cast<unsigned>(SIdx) < SCount)
+        return (HasRA ? 1 : 0) + SIdx;
+      return -1;
+    };
+    for (auto &CS : CSI) {
+      int K = GetCrypDomK(CS.getReg());
+      if (K >= 0) {
+        int64_t Off = VMapOff + 8 * static_cast<int64_t>(K + 1);
+        int FI = MFI.CreateFixedSpillStackObject(8, Off);
+        assert(FI < 0);
+        CS.setFrameIdx(FI);
+      }
+    }
+  }
+
   for (auto &CS : CSI) {
+    if (RVFI->hasCrypDomCalleeSave() && CS.getFrameIdx() < 0)
+      continue;
     MCRegister Reg = CS.getReg();
     const TargetRegisterClass *RC = RegInfo->getMinimalPhysRegClass(Reg);
     unsigned Size = RegInfo->getSpillSize(*RC);
@@ -2163,6 +2319,13 @@ bool RISCVFrameLowering::spillCalleeSavedRegisters(
     // Add registers spilled in libcall as liveins.
     for (auto &CS : CSI)
       MBB.addLiveIn(CS.getReg());
+  }
+
+  if (RVFI->hasCrypDomCalleeSave()) {
+    for (auto &CS : CSI) {
+      if (CS.getFrameIdx() < 0)
+        MBB.addLiveIn(CS.getReg());
+    }
   }
 
   // Manually spill values not spilled by libcall & Push/Pop.

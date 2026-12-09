@@ -298,6 +298,7 @@ struct Config {
   bool armJ1J2BranchEncoding = false;
   bool armCMSESupport = false;
   bool asNeeded = false;
+  bool crypdom = false;
   bool armBe8 = false;
   BsymbolicKind bsymbolic = BsymbolicKind::None;
   CGProfileSortKind callGraphProfileSort;
@@ -572,6 +573,7 @@ struct InStruct {
   std::unique_ptr<InputSection> attributes;
   std::unique_ptr<SyntheticSection> hexagonAttributes;
   std::unique_ptr<SyntheticSection> riscvAttributes;
+  std::unique_ptr<SyntheticSection> crypdomHeader;
   std::unique_ptr<BssSection> bss;
   std::unique_ptr<BssSection> bssRelRo;
   std::unique_ptr<SyntheticSection> gnuProperty;

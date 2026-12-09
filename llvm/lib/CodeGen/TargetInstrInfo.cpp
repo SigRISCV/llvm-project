@@ -787,6 +787,9 @@ MachineInstr *TargetInstrInfo::foldMemoryOperand(MachineInstr &MI,
     return nullptr;
 
   const MachineOperand &MO = MI.getOperand(1 - Ops[0]);
+  Register FoldedVReg = MI.getOperand(Ops[0]).isReg()
+                            ? MI.getOperand(Ops[0]).getReg()
+                            : Register();
   MachineBasicBlock::iterator Pos = MI;
   if (Flags == MachineMemOperand::MOStore) {
     if (MO.isUndef()) {
@@ -795,10 +798,10 @@ MachineInstr *TargetInstrInfo::foldMemoryOperand(MachineInstr &MI,
       BuildMI(*MBB, Pos, MI.getDebugLoc(), get(TargetOpcode::KILL)).add(MO);
     } else {
       storeRegToStackSlot(*MBB, Pos, MO.getReg(), MO.isKill(), FI, RC,
-                          Register());
+                          FoldedVReg);
     }
   } else
-    loadRegFromStackSlot(*MBB, Pos, MO.getReg(), FI, RC, Register());
+    loadRegFromStackSlot(*MBB, Pos, MO.getReg(), FI, RC, FoldedVReg);
 
   return &*--Pos;
 }

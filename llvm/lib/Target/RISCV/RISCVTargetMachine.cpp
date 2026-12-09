@@ -10,7 +10,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "RISCVCrypDomEarlyLower.h"
 #include "RISCVTargetMachine.h"
+#include "llvm/Transforms/Utils/Mem2Reg.h"
 #include "MCTargetDesc/RISCVBaseInfo.h"
 #include "RISCV.h"
 #include "RISCVMachineFunctionInfo.h"
@@ -542,6 +544,7 @@ void RISCVPassConfig::addPreSched2() {
 }
 
 void RISCVPassConfig::addPreEmitPass() {
+  addPass(createRISCVCrypDomMIRVerifierPass());
   // TODO: It would potentially be better to schedule copy propagation after
   // expanding pseudos (in addPreEmitPass2). However, performing copy
   // propagation after the machine outliner (which runs after addPreEmitPass)
@@ -606,6 +609,7 @@ void RISCVPassConfig::addPreRegAlloc() {
     addPass(&MachinePipelinerID);
 
   addPass(createRISCVVMV0EliminationPass());
+  addPass(createRISCVCrypDomVRegClassifierPass());
 }
 
 void RISCVPassConfig::addFastRegAlloc() {
@@ -628,6 +632,12 @@ bool RISCVPassConfig::addILPOpts() {
 }
 
 void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+  PB.registerPipelineStartEPCallback(
+      [](ModulePassManager &MPM, OptimizationLevel Level) {
+        if (Level != OptimizationLevel::O0)
+          MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
+        MPM.addPass(RISCVCrypDomEarlyLowerPass());
+      });
   PB.registerLateLoopOptimizationsEPCallback([=](LoopPassManager &LPM,
                                                  OptimizationLevel Level) {
     if (Level != OptimizationLevel::O0)

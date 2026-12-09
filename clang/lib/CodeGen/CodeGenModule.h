@@ -473,6 +473,10 @@ private:
   /// emitted when the translation unit is complete.
   CtorList GlobalDtors;
 
+  /// Defined globals recorded for CrypDom .crypdom_meta emission.
+  SmallVector<std::pair<const VarDecl *, llvm::GlobalVariable *>, 32>
+      CrypDomGlobals;
+
   /// An ordered map of canonical GlobalDecls to their mangled names.
   llvm::MapVector<GlobalDecl, StringRef> MangledDeclNames;
   llvm::StringMap<GlobalDecl, llvm::BumpPtrAllocator> Manglings;
@@ -1896,6 +1900,10 @@ private:
   void EmitMultiVersionFunctionDefinition(GlobalDecl GD, llvm::GlobalValue *GV);
 
   void EmitGlobalVarDefinition(const VarDecl *D, bool IsTentative = false);
+  void recordCrypDomGlobal(const VarDecl *D, llvm::GlobalVariable *GV) {
+    if (LangOpts.CrypDom && D && GV)
+      CrypDomGlobals.emplace_back(D, GV);
+  }
   void EmitAliasDefinition(GlobalDecl GD);
   void emitIFuncDefinition(GlobalDecl GD);
   void emitCPUDispatchDefinition(GlobalDecl GD);

@@ -12,6 +12,7 @@
 
 #include "CodeGenFunction.h"
 #include "CGBlocks.h"
+#include "CGCrypDom.h"
 #include "CGCUDARuntime.h"
 #include "CGCXXABI.h"
 #include "CGCleanup.h"
@@ -2221,6 +2222,9 @@ CodeGenFunction::EmitNullInitialization(Address DestPtr, QualType Ty) {
   if (getLangOpts().CPlusPlus)
     if (const auto *RD = Ty->getAsCXXRecordDecl(); RD && RD->isEmpty())
       return;
+
+  if (crypdom_cg::tryEmitCrypDomNullInit(*this, DestPtr, Ty))
+    return;
 
   if (DestPtr.getElementType() != Int8Ty)
     DestPtr = DestPtr.withElementType(Int8Ty);

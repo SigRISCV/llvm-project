@@ -566,3 +566,20 @@ foreach i = 0 - 3 in {
   def : SysReg<"qc.mwpendaddr" # i,   !add(0x7D4, i)>;
 }
 } // FeatureVendorXqciint, isRV32Only
+
+// XCrypDom
+let FeaturesRequired = [{ {RISCV::FeatureVendorXCrypDom} }] in {
+def : SysReg<"mkeyl",      0x7F0>;
+def : SysReg<"mkeyh",      0x7F1>;
+foreach i = 0 - 31 in {
+  def : SysReg<"cd_gpr_sr" # i, !add(0x5D0, i)>;
+}
+def : SysReg<"skeyl",      0x5F0>;
+def : SysReg<"skeyh",      0x5F1>;
+def : SysReg<"cd_pc_sr",   0x5F2>;
+def : SysReg<"cdcsr",      0x5F3>;
+def : SysReg<"cd_exit_pc", 0x5F4>;
+foreach i = 0 - 3 in {
+  def : SysReg<"cd_prng" # i, !add(0x5F5, i)>;
+}
+} // FeatureVendorXCrypDom

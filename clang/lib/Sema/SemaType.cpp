@@ -8972,6 +8972,27 @@ static void processTypeAttrs(TypeProcessingState &state, QualType &type,
         HandleLifetimeCaptureByAttr(state, type, attr);
       break;
 
+    case ParsedAttr::AT_CrypDomRaw: {
+      if (TAL == TAL_DeclChunk ||
+          state.getDeclarator().getContext() == DeclaratorContext::TypeName) {
+        ASTContext &Ctx = state.getSema().Context;
+        type = state.getAttributedType(
+            createSimpleAttr<CrypDomRawAttr>(Ctx, attr), type, type);
+        attr.setUsedAsTypeAttr();
+      }
+      break;
+    }
+    case ParsedAttr::AT_CrypDomRand: {
+      if (TAL == TAL_DeclSpec || TAL == TAL_DeclChunk ||
+          state.getDeclarator().getContext() == DeclaratorContext::TypeName) {
+        ASTContext &Ctx = state.getSema().Context;
+        type = state.getAttributedType(
+            createSimpleAttr<CrypDomRandAttr>(Ctx, attr), type, type);
+        attr.setUsedAsTypeAttr();
+      }
+      break;
+    }
+
     case ParsedAttr::AT_NoDeref: {
       // FIXME: `noderef` currently doesn't work correctly in [[]] syntax.
       // See https://github.com/llvm/llvm-project/issues/55790 for details.

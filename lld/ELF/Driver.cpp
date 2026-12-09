@@ -24,6 +24,7 @@
 
 #include "Driver.h"
 #include "Config.h"
+#include "CrypDomSection.h"
 #include "ICF.h"
 #include "InputFiles.h"
 #include "InputSection.h"
@@ -1527,6 +1528,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.rejectMismatch = !args.hasArg(OPT_no_warn_mismatch);
   ctx.arg.relax = args.hasFlag(OPT_relax, OPT_no_relax, true);
   ctx.arg.relaxGP = args.hasFlag(OPT_relax_gp, OPT_no_relax_gp, false);
+  ctx.arg.crypdom = args.hasFlag(OPT_crypdom, OPT_no_crypdom, false);
   ctx.arg.rpath = getRpath(args);
   ctx.arg.relocatable = args.hasArg(OPT_relocatable);
   ctx.arg.resolveGroups =
@@ -3463,8 +3465,10 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     mergeHexagonAttributesSections(ctx);
 
   // Merge .riscv.attributes sections.
-  if (ctx.arg.emachine == EM_RISCV)
+  if (ctx.arg.emachine == EM_RISCV) {
     mergeRISCVAttributesSections(ctx);
+    mergeCrypDomMetaSections(ctx);
+  }
 
   {
     llvm::TimeTraceScope timeScope("Assign sections");

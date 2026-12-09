@@ -1423,6 +1423,12 @@ static void InitializePredefinedMacros(const TargetInfo &TI,
   //   macro name is defined to have the decimal value yyyymm where
   //   yyyy and mm are the year and the month designations of the
   //   version of the OpenMP API that the implementation support.
+  if (LangOpts.CrypDom) {
+    Builder.defineMacro("__CRYPDOM__", "1");
+    Builder.defineMacro("__raw", "__attribute__((crypdom_raw))");
+    Builder.defineMacro("__rand", "__attribute__((crypdom_rand))");
+  }
+
   if (!LangOpts.OpenMPSimd) {
     switch (LangOpts.OpenMP) {
     case 0:

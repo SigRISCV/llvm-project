@@ -2064,9 +2064,11 @@ template <class ELFT> void Writer<ELFT>::finalizeSections() {
         addPhdrForSection(part, SHT_MIPS_OPTIONS, PT_MIPS_OPTIONS, PF_R);
         addPhdrForSection(part, SHT_MIPS_ABIFLAGS, PT_MIPS_ABIFLAGS, PF_R);
       }
-      if (ctx.arg.emachine == EM_RISCV)
+      if (ctx.arg.emachine == EM_RISCV) {
         addPhdrForSection(part, SHT_RISCV_ATTRIBUTES, PT_RISCV_ATTRIBUTES,
                           PF_R);
+        addPhdrForSection(part, SHT_RISCV_CRYPDOM, PT_RISCV_CRYPDOM, PF_R);
+      }
     }
     ctx.out.programHeaders->size =
         sizeof(Elf_Phdr) * ctx.mainPart->phdrs.size();

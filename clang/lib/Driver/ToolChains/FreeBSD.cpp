@@ -224,6 +224,9 @@ void freebsd::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("-X");
     if (Args.hasArg(options::OPT_mno_relax))
       CmdArgs.push_back("--no-relax");
+    if (Triple.isRISCV64() &&
+        Args.hasFlag(options::OPT_mcrypdom, options::OPT_mno_crypdom, false))
+      CmdArgs.push_back("--crypdom");
   }
 
   if (Arg *A = Args.getLastArg(options::OPT_G)) {
@@ -334,6 +337,16 @@ void freebsd::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       CmdArgs.push_back("--as-needed");
       CmdArgs.push_back("-lgcc_s");
       CmdArgs.push_back("--no-as-needed");
+    }
+
+    if (Triple.isRISCV64() &&
+        Args.hasFlag(options::OPT_mcrypdom, options::OPT_mno_crypdom, false)) {
+      StringRef FidMode =
+          Args.getLastArgValue(options::OPT_mcrypdom_fid_mode_EQ, "role");
+      CmdArgs.push_back("--push-state");
+      CmdArgs.push_back("--whole-archive");
+      CmdArgs.push_back(FidMode == "off" ? "-lcrypdom_fidoff" : "-lcrypdom");
+      CmdArgs.push_back("--pop-state");
     }
 
     if (Args.hasArg(options::OPT_pthread)) {

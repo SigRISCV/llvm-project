@@ -1146,6 +1146,14 @@ def HasVendorXVentanaCondOps : Predicate<"Subtarget->hasVendorXVentanaCondOps()"
                                AssemblerPredicate<(all_of FeatureVendorXVentanaCondOps),
                                    "'XVentanaCondOps' (Ventana Conditional Ops)">;
 
+// CrypDom Extension
+
+def FeatureVendorXCrypDom
+    : RISCVExtension<0, 1, "CrypDom cryptographic data ownership extension">;
+def HasVendorXCrypDom : Predicate<"Subtarget->hasVendorXCrypDom()">,
+                        AssemblerPredicate<(all_of FeatureVendorXCrypDom),
+                            "'XCrypDom' (CrypDom cryptographic data ownership extension)">;
+
 // T-Head Extensions
 
 def FeatureVendorXTHeadBa

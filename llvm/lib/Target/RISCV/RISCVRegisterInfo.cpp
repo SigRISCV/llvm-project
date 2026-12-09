@@ -12,6 +12,7 @@
 
 #include "RISCVRegisterInfo.h"
 #include "RISCV.h"
+#include "RISCVMachineFunctionInfo.h"
 #include "RISCVSubtarget.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -141,6 +142,16 @@ BitVector RISCVRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   markSuperRegs(Reserved, RISCV::X4_H); // tp
   if (TFI->hasFP(MF))
     markSuperRegs(Reserved, RISCV::X8_H); // fp
+  // CrypDom: reserve SavedSPReg (s2 if hasBP, s1 if hasFP, s0 otherwise)
+  // to preserve caller's (sp, V, OID) across SETOID sp, sp.
+  if (RISCVMachineFunctionInfo::isCrypDomFunction(MF)) {
+    if (TFI->hasBP(MF))
+      markSuperRegs(Reserved, RISCV::X18_H); // s2
+    else if (TFI->hasFP(MF))
+      markSuperRegs(Reserved, RISCV::X9_H); // s1
+    else
+      markSuperRegs(Reserved, RISCV::X8_H); // s0
+  }
   // Reserve the base register if we need to realign the stack and allocate
   // variable-sized objects at runtime.
   if (TFI->hasBP(MF))
@@ -545,6 +556,11 @@ bool RISCVRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       MI.getOperand(FIOperandNum + 1).ChangeToImmediate(0);
     } else if (Opc == RISCV::MIPS_PREF && !isUInt<9>(Val)) {
       // MIPS Prefetch instructions require the offset to be 9 bits encoded.
+      MI.getOperand(FIOperandNum + 1).ChangeToImmediate(0);
+    } else if ((Opc == RISCV::CD_LF_D || Opc == RISCV::CD_LF_C ||
+                Opc == RISCV::CD_SF_D || Opc == RISCV::CD_SF_C) &&
+               ((Lo12 & 7) != 0 || Lo12 > 2040)) {
+      // CrypDom LF/SF require 8-byte aligned signed 12-bit offset [-2048,+2040].
       MI.getOperand(FIOperandNum + 1).ChangeToImmediate(0);
     } else if ((Opc == RISCV::PseudoRV32ZdinxLD ||
                 Opc == RISCV::PseudoRV32ZdinxSD) &&

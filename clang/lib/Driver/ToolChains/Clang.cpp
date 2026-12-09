@@ -1996,6 +1996,36 @@ void Clang::AddRISCVTargetArgs(const ArgList &Args,
     CmdArgs.push_back(A->getValue());
   }
 
+  if (Args.hasFlag(options::OPT_mcrypdom, options::OPT_mno_crypdom, false)) {
+    CmdArgs.push_back("-mcrypdom");
+    const Driver &D = getToolChain().getDriver();
+    if (Arg *A = Args.getLastArg(options::OPT_mcrypdom_spill_EQ)) {
+      StringRef V = A->getValue();
+      if (V != "ptr-only" && V != "all")
+        D.Diag(diag::err_drv_unsupported_option_argument) << A->getSpelling() << V;
+      else
+        A->render(Args, CmdArgs);
+    }
+    if (Arg *A = Args.getLastArg(options::OPT_mcrypdom_protect_data_EQ)) {
+      StringRef V = A->getValue();
+      if (V != "rand-only" && V != "all-64bit")
+        D.Diag(diag::err_drv_unsupported_option_argument) << A->getSpelling() << V;
+      else
+        A->render(Args, CmdArgs);
+    }
+    if (Arg *A = Args.getLastArg(options::OPT_mcrypdom_fid_mode_EQ)) {
+      StringRef V = A->getValue();
+      if (V != "role" && V != "per-field" && V != "off")
+        D.Diag(diag::err_drv_unsupported_option_argument) << A->getSpelling() << V;
+      else
+        A->render(Args, CmdArgs);
+    }
+    // CrypDom requires PC-relative addressing (auipc) so global addresses
+    // inherit PC_SR rather than lui (V=0).
+    if (!Args.hasArg(options::OPT_mcmodel_EQ))
+      CmdArgs.push_back("-mcmodel=medium");
+  }
+
   if (!Args.hasFlag(options::OPT_mimplicit_float,
                     options::OPT_mno_implicit_float, true))
     CmdArgs.push_back("-no-implicit-float");

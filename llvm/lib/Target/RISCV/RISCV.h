@@ -119,6 +119,8 @@ FunctionPass *createRISCVVLOptimizerPass();
 void initializeRISCVVLOptimizerPass(PassRegistry &);
 
 FunctionPass *createRISCVVMV0EliminationPass();
+FunctionPass *createRISCVCrypDomVRegClassifierPass();
+FunctionPass *createRISCVCrypDomMIRVerifierPass();
 void initializeRISCVVMV0EliminationPass(PassRegistry &);
 
 void initializeRISCVAsmPrinterPass(PassRegistry &);

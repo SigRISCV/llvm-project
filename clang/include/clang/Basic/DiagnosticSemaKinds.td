@@ -13710,4 +13710,13 @@ def err_amdgcn_load_lds_size_invalid_value : Error<"invalid size value">;
 def note_amdgcn_load_lds_size_valid_value : Note<"size must be %select{1, 2, or 4|1, 2, 4, 12 or 16}0">;
 
 def err_amdgcn_coop_atomic_invalid_as : Error<"cooperative atomic requires a global or generic pointer">;
+
+// CrypDom diagnostics
+def err_crypdom_unaligned_protected_field : Error<
+  "protected CrypDom field %0 has unaligned byte offset %1 "
+  "(must be 8-byte aligned; mark field '__raw' to opt out)">;
+def warn_crypdom_raw_callback : Warning<
+  "passing non-'__raw' CrypDom function %0 as callback to external function %1; "
+  "external code executes with CrypDom disabled (EN=0), so callbacks must be marked '__raw'">,
+  InGroup<CrypDomCallback>;
 } // end of sema component.

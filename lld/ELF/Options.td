@@ -419,6 +419,10 @@ defm relax: BB<"relax",
   "Enable target-specific relaxations if supported (default)",
   "Disable target-specific relaxations">;
 
+defm crypdom: BB<"crypdom",
+  "Emit PT_RISCV_CRYPDOM header for CrypDom binaries",
+  "Do not force PT_RISCV_CRYPDOM header emission">;
+
 defm relax_gp: BB<"relax-gp",
   "Enable global pointer relaxation",
   "Disable global pointer relaxation (default)">;

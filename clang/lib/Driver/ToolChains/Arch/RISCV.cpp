@@ -176,6 +176,9 @@ void riscv::getRISCVTargetFeatures(const Driver &D, const llvm::Triple &Triple,
     Features.push_back("+unaligned-vector-mem");
   }
 
+  if (Args.hasFlag(options::OPT_mcrypdom, options::OPT_mno_crypdom, false))
+    Features.push_back("+xcrypdom");
+
   // Now add any that the user explicitly requested on the command line,
   // which may override the defaults.
   handleTargetFeaturesGroup(D, Triple, Args, Features,

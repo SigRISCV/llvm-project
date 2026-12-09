@@ -16,7 +16,10 @@
 #include "RISCVSubtarget.h"
 #include "llvm/CodeGen/MIRYamlMapping.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Module.h"
 
 namespace llvm {
 
@@ -85,6 +88,24 @@ private:
 
   /// Does it probe the stack for a dynamic allocation?
   bool HasDynamicAllocation = false;
+
+public:
+  /// CrypDom 3-state register classification lattice for SSA MachineIR
+  /// spill selection.
+  enum class CrypDomRegClass : uint8_t {
+    Unknown = 0,
+    PlainData = 1,
+    RandData = 2,
+    DomPtr = 3,
+  };
+
+private:
+  DenseMap<Register, CrypDomRegClass> CrypDomVRegClass;
+  DenseMap<int, CrypDomRegClass> CrypDomSpillSlotClass;
+  bool CrypDomUseCS = false;
+  bool CrypDomHasRA = false;
+  uint8_t CrypDomSCount = 0;
+  int64_t CrypDomCSOffset = 0;
 
 public:
   RISCVMachineFunctionInfo(const Function &F, const RISCVSubtarget *STI);
@@ -218,6 +239,73 @@ public:
 
   bool hasDynamicAllocation() const { return HasDynamicAllocation; }
   void setDynamicAllocation() { HasDynamicAllocation = true; }
+
+  // --- CrypDom helpers & per-MF state ---
+  static bool isCrypDomFunction(const MachineFunction &MF) {
+    const auto &STI = MF.getSubtarget<RISCVSubtarget>();
+    if (!STI.hasVendorXCrypDom() || !STI.is64Bit())
+      return false;
+    const Function &F = MF.getFunction();
+    if (F.hasFnAttribute("crypdom-raw"))
+      return false;
+    const Module *M = F.getParent();
+    if (!M)
+      return false;
+    if (auto *MD = M->getModuleFlag("crypdom-enabled"))
+      if (auto *CI = mdconst::dyn_extract<ConstantInt>(MD))
+        return !CI->isZero();
+    return false;
+  }
+
+  static bool isCrypDomSpillAll(const MachineFunction &MF) {
+    const Module *M = MF.getFunction().getParent();
+    if (!M)
+      return false;
+    if (auto *MD = M->getModuleFlag("crypdom-spill-mode"))
+      if (auto *S = dyn_cast<MDString>(MD))
+        return S->getString() == "all";
+    return false;
+  }
+
+  static uint64_t getCrypDomSpillFID(const MachineFunction &MF) {
+    const Module *M = MF.getFunction().getParent();
+    if (M) {
+      if (auto *MD = M->getModuleFlag("crypdom-fid-mode"))
+        if (auto *S = dyn_cast<MDString>(MD))
+          if (S->getString() == "off")
+            return 0;
+    }
+    return 3; // Paper Table 4: F_SP = 3
+  }
+
+  void setCrypDomVRegClass(Register VReg, CrypDomRegClass C) {
+    CrypDomVRegClass[VReg] = C;
+  }
+  CrypDomRegClass getCrypDomVRegClass(Register VReg) const {
+    auto It = CrypDomVRegClass.find(VReg);
+    return It == CrypDomVRegClass.end() ? CrypDomRegClass::Unknown : It->second;
+  }
+  void setCrypDomSpillSlotClass(int FI, CrypDomRegClass C) {
+    CrypDomSpillSlotClass[FI] = C;
+  }
+  CrypDomRegClass getCrypDomSpillSlotClass(int FI) const {
+    auto It = CrypDomSpillSlotClass.find(FI);
+    return It == CrypDomSpillSlotClass.end() ? CrypDomRegClass::Unknown : It->second;
+  }
+
+  bool hasCrypDomCalleeSave() const { return CrypDomUseCS; }
+  bool getCrypDomHasRA() const { return CrypDomHasRA; }
+  uint8_t getCrypDomSCount() const { return CrypDomSCount; }
+  uint8_t getCrypDomSeq() const {
+    return static_cast<uint8_t>((CrypDomHasRA ? 16U : 0U) | (CrypDomSCount & 0xFU));
+  }
+  int64_t getCrypDomCSOffset() const { return CrypDomCSOffset; }
+  void setCrypDomCalleeSave(bool HasRA, uint8_t SCount) {
+    CrypDomUseCS = true;
+    CrypDomHasRA = HasRA;
+    CrypDomSCount = SCount;
+  }
+  void setCrypDomCSOffset(int64_t Off) { CrypDomCSOffset = Off; }
 };
 
 } // end namespace llvm

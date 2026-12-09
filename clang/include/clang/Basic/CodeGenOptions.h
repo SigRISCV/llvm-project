@@ -552,6 +552,15 @@ public:
   /// hotpatching. See -fms-secure-hotpatch-functions-file.
   std::string MSSecureHotPatchFunctionsFile;
 
+  /// CrypDom spill protection mode: "ptr-only" (default) or "all".
+  std::string CrypDomSpillMode = "ptr-only";
+
+  /// CrypDom data protection mode: "rand-only" (default) or "all-64bit".
+  std::string CrypDomProtectData = "rand-only";
+
+  /// CrypDom FID assignment mode: "role" (default), "per-field", or "off".
+  std::string CrypDomFidMode = "role";
+
   /// A list of functions which will be compiled for hotpatching.
   /// See -fms-secure-hotpatch-functions-list.
   std::vector<std::string> MSSecureHotPatchFunctionsList;

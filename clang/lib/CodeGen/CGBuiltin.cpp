@@ -13,6 +13,7 @@
 #include "CGBuiltin.h"
 #include "ABIInfo.h"
 #include "CGCUDARuntime.h"
+#include "CGCrypDom.h"
 #include "CGCXXABI.h"
 #include "CGDebugInfo.h"
 #include "CGObjCRuntime.h"
@@ -4566,8 +4567,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     Value *SizeVal = EmitScalarExpr(E->getArg(2));
     EmitArgCheck(TCK_Store, Dest, E->getArg(0), 0);
     EmitArgCheck(TCK_Load, Src, E->getArg(1), 1);
-    auto *I = Builder.CreateMemCpy(Dest, Src, SizeVal, false);
-    addInstToNewSourceAtom(I, nullptr);
+    if (!crypdom_cg::tryEmitCrypDomMemCopy(*this, E, Dest, Src, SizeVal,
+                                           /*IsMove=*/false)) {
+      auto *I = Builder.CreateMemCpy(Dest, Src, SizeVal, false);
+      addInstToNewSourceAtom(I, nullptr);
+    }
     if (BuiltinID == Builtin::BImempcpy ||
         BuiltinID == Builtin::BI__builtin_mempcpy)
       return RValue::get(Builder.CreateInBoundsGEP(
@@ -4653,8 +4657,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
                   .getQuantity()));
     EmitArgCheck(TCK_Store, Dest, E->getArg(0), 0);
     EmitArgCheck(TCK_Load, Src, E->getArg(1), 1);
-    auto *I = Builder.CreateMemMove(Dest, Src, SizeVal, false);
-    addInstToNewSourceAtom(I, nullptr);
+    if (!crypdom_cg::tryEmitCrypDomMemCopy(*this, E, Dest, Src, SizeVal,
+                                           /*IsMove=*/true)) {
+      auto *I = Builder.CreateMemMove(Dest, Src, SizeVal, false);
+      addInstToNewSourceAtom(I, nullptr);
+    }
     return RValue::get(Dest, *this);
   }
   case Builtin::BImemset:
@@ -4665,8 +4672,10 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     Value *SizeVal = EmitScalarExpr(E->getArg(2));
     EmitNonNullArgCheck(Dest, E->getArg(0)->getType(),
                         E->getArg(0)->getExprLoc(), FD, 0);
-    auto *I = Builder.CreateMemSet(Dest, ByteVal, SizeVal, false);
-    addInstToNewSourceAtom(I, ByteVal);
+    if (!crypdom_cg::tryEmitCrypDomMemSet(*this, E, Dest, ByteVal, SizeVal)) {
+      auto *I = Builder.CreateMemSet(Dest, ByteVal, SizeVal, false);
+      addInstToNewSourceAtom(I, ByteVal);
+    }
     return RValue::get(Dest, *this);
   }
   case Builtin::BI__builtin_memset_inline: {

@@ -13,6 +13,7 @@
 #include "CGCXXABI.h"
 #include "CGDebugInfo.h"
 #include "CGHLSLRuntime.h"
+#include "CGCrypDom.h"
 #include "CGObjCRuntime.h"
 #include "CGRecordLayout.h"
 #include "CodeGenFunction.h"
@@ -2152,7 +2153,8 @@ static void CheckAggExprForMemSetUse(AggValueSlot &Slot, const Expr *E,
   llvm::Constant *SizeVal = CGF.Builder.getInt64(Size.getQuantity());
 
   Address Loc = Slot.getAddress().withElementType(CGF.Int8Ty);
-  CGF.Builder.CreateMemSet(Loc, CGF.Builder.getInt8(0), SizeVal, false);
+  if (!crypdom_cg::tryEmitCrypDomNullInit(CGF, Loc, E->getType()))
+    CGF.Builder.CreateMemSet(Loc, CGF.Builder.getInt8(0), SizeVal, false);
 
   // Tell the AggExprEmitter that the slot is known zero.
   Slot.setZeroed();
@@ -2277,6 +2279,10 @@ void CodeGenFunction::EmitAggregateCopy(LValue Dest, LValue Src, QualType Ty,
         return;
     }
   }
+
+  if (crypdom_cg::tryEmitCrypDomAggregateCopy(*this, Dest, Src, Ty,
+                                              isVolatile))
+    return;
 
   // Aggregate assignment turns into llvm.memcpy.  This is almost valid per
   // C99 6.5.16.1p3, which states "If the value being stored in an object is

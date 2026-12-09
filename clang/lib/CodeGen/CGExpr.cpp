@@ -15,6 +15,8 @@
 #include "CGCXXABI.h"
 #include "CGCall.h"
 #include "CGCleanup.h"
+#include "CGCrypDom.h"
+#include "clang/AST/CrypDomUtils.h"
 #include "CGDebugInfo.h"
 #include "CGHLSLRuntime.h"
 #include "CGObjCRuntime.h"
@@ -2178,6 +2180,7 @@ llvm::Value *CodeGenFunction::EmitLoadOfScalar(Address Addr, bool Volatile,
   }
 
   CGM.DecorateInstructionWithTBAA(Load, TBAAInfo);
+  crypdom_cg::decorateCrypDomLoad(*this, Load, Ty);
 
   maybeAttachRangeForLoad(Load, Ty, Loc);
 
@@ -2332,6 +2335,7 @@ void CodeGenFunction::EmitStoreOfScalar(llvm::Value *Value, Address Addr,
   }
 
   CGM.DecorateInstructionWithTBAA(Store, TBAAInfo);
+  crypdom_cg::decorateCrypDomStore(*this, Store, Ty);
 }
 
 void CodeGenFunction::EmitStoreOfScalar(llvm::Value *value, LValue lvalue,
@@ -3098,6 +3102,8 @@ LValue CodeGenFunction::EmitLoadOfPointerLValue(Address PtrAddr,
 static LValue EmitGlobalVarDeclLValue(CodeGenFunction &CGF,
                                       const Expr *E, const VarDecl *VD) {
   QualType T = E->getType();
+  if (CGF.getLangOpts().CrypDom)
+    T = crypdom_cg::applyCrypDomDeclAttrs(CGF.getContext(), T, VD);
 
   // If it's thread_local, emit a call to its wrapper function instead.
   if (VD->getTLSKind() == VarDecl::TLS_Dynamic &&
@@ -3246,6 +3252,8 @@ static bool canEmitSpuriousReferenceToVariable(CodeGenFunction &CGF,
 LValue CodeGenFunction::EmitDeclRefLValue(const DeclRefExpr *E) {
   const NamedDecl *ND = E->getDecl();
   QualType T = E->getType();
+  if (getLangOpts().CrypDom)
+    T = crypdom_cg::applyCrypDomDeclAttrs(getContext(), T, ND);
 
   assert(E->isNonOdrUse() != NOUR_Unevaluated &&
          "should not emit an unevaluated operand");
@@ -5350,6 +5358,8 @@ LValue CodeGenFunction::EmitLValueForField(LValue base, const FieldDecl *field,
   // FIXME: this should get propagated down through anonymous structs
   // and unions.
   QualType FieldType = field->getType();
+  if (getLangOpts().CrypDom)
+    FieldType = crypdom_cg::applyCrypDomDeclAttrs(getContext(), FieldType, field);
   const RecordDecl *rec = field->getParent();
   AlignmentSource BaseAlignSource = BaseInfo.getAlignmentSource();
   LValueBaseInfo FieldBaseInfo(getFieldAlignmentSource(BaseAlignSource));
@@ -6640,6 +6650,23 @@ RValue CodeGenFunction::EmitCall(QualType CalleeType,
         EmitAllocToken(LocalCallOrInvoke, E);
       }
     }
+  }
+  if (LocalCallOrInvoke && getLangOpts().CrypDom && E && !OrigCallee.isBuiltin()) {
+    const Expr *CE = E->getCallee()->IgnoreParenImpCasts();
+    bool IsRawInd = crypdom::hasCrypDomRawType(CalleeType) ||
+                    crypdom::hasCrypDomRawType(E->getCallee()->getType()) ||
+                    crypdom::hasCrypDomRawType(CE->getType());
+    if (!IsRawInd) {
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(CE))
+        IsRawInd = DRE->getDecl()->hasAttr<CrypDomRawAttr>() ||
+                   crypdom::hasCrypDomRawType(DRE->getDecl()->getType());
+      else if (const auto *ME = dyn_cast<MemberExpr>(CE))
+        IsRawInd = ME->getMemberDecl()->hasAttr<CrypDomRawAttr>() ||
+                   crypdom::hasCrypDomRawType(ME->getMemberDecl()->getType());
+    }
+    if (IsRawInd)
+      LocalCallOrInvoke->addFnAttr(
+          llvm::Attribute::get(getLLVMContext(), "crypdom-raw-call"));
   }
   if (CallOrInvoke)
     *CallOrInvoke = LocalCallOrInvoke;

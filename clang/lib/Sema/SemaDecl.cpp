@@ -13,6 +13,8 @@
 #include "TypeLocBuilder.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/CrypDomUtils.h"
+#include "clang/AST/RecordLayout.h"
 #include "clang/AST/ASTLambda.h"
 #include "clang/AST/CXXInheritance.h"
 #include "clang/AST/CharUnits.h"
@@ -19956,6 +19958,29 @@ void Sema::ActOnFields(Scope *S, SourceLocation RecLoc, Decl *EnclosingDecl,
 
     // Handle attributes before checking the layout.
     ProcessDeclAttributeList(S, Record, Attrs);
+
+    // CrypDom: enforce strict 8-byte alignment for protected pointer and
+    // __rand fields in user-defined structs (hardware LF/SF requires EA % 8 == 0).
+    if (getLangOpts().CrypDom && !Record->isInvalidDecl() &&
+        !Record->isDependentType() && !Record->hasAttr<CrypDomRawAttr>() &&
+        !(Record->getLocation().isValid() &&
+          SourceMgr.isInSystemHeader(Record->getLocation()))) {
+      const ASTRecordLayout &Layout = Context.getASTRecordLayout(Record);
+      unsigned FieldIdx = 0;
+      for (const FieldDecl *FD : Record->fields()) {
+        uint64_t OffsetBits = Layout.getFieldOffset(FieldIdx++);
+        if (FD->isBitField())
+          continue;
+        QualType FTy = FD->getType();
+        bool Protected = crypdom::isProtectedPointer(FTy, FD) ||
+                         crypdom::isProtectedData(Context, FTy, FD,
+                                                  /*ProtectAll64Bit=*/false);
+        if (Protected && (OffsetBits % 64) != 0) {
+          Diag(FD->getLocation(), diag::err_crypdom_unaligned_protected_field)
+              << FD << (OffsetBits / 8);
+        }
+      }
+    }
 
     // Maybe randomize the record's decls. We automatically randomize a record
     // of function pointers, unless it has the "no_randomize_layout" attribute.

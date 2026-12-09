@@ -322,6 +322,68 @@ void RISCVAsmPrinter::emitInstruction(const MachineInstr *MI) {
   case RISCV::KCFI_CHECK:
     LowerKCFI_CHECK(*MI);
     return;
+  case RISCV::PseudoCD_SWITCHS_DIR: {
+    const MachineOperand &CalleeMO = MI->getOperand(0);
+    MCSymbol *Sym = nullptr;
+    bool UseGot = true;
+    if (CalleeMO.isGlobal()) {
+      const GlobalValue *GV = CalleeMO.getGlobal();
+      Sym = getSymbol(GV);
+      UseGot = GV->isDeclaration();
+    } else if (CalleeMO.isSymbol()) {
+      Sym = GetExternalSymbolSymbol(CalleeMO.getSymbolName());
+      UseGot = true;
+    }
+    assert(Sym && "PseudoCD_SWITCHS_DIR missing target symbol");
+    MCSymbol *AuipcLbl = OutContext.createTempSymbol("cd_sw_", true);
+    OutStreamer->emitLabel(AuipcLbl);
+    const MCExpr *SymRef = MCSymbolRefExpr::create(Sym, OutContext);
+    const MCExpr *HiExpr = MCSpecifierExpr::create(
+        SymRef, UseGot ? ELF::R_RISCV_GOT_HI20 : ELF::R_RISCV_PCREL_HI20,
+        OutContext);
+    const MCExpr *LoExpr = MCSpecifierExpr::create(
+        MCSymbolRefExpr::create(AuipcLbl, OutContext),
+        RISCV::S_PCREL_LO, OutContext);
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(RISCV::AUIPC).addReg(RISCV::X6).addExpr(HiExpr));
+    if (UseGot) {
+      EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::LD)
+                                       .addReg(RISCV::X6)
+                                       .addReg(RISCV::X6)
+                                       .addExpr(LoExpr));
+    } else {
+      EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::ADDI)
+                                       .addReg(RISCV::X6)
+                                       .addReg(RISCV::X6)
+                                       .addExpr(LoExpr));
+    }
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_SWITCHS)
+                                     .addReg(RISCV::X1)
+                                     .addReg(RISCV::X6)
+                                     .addReg(RISCV::X0));
+    // Clear stale frozen ShadowRegs on caller-saved return registers a0/a1.
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_RSTOID)
+                                     .addReg(RISCV::X10)
+                                     .addReg(RISCV::X10));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_RSTOID)
+                                     .addReg(RISCV::X11)
+                                     .addReg(RISCV::X11));
+    return;
+  }
+  case RISCV::PseudoCD_SWITCHS_IND: {
+    Register TargetReg = MI->getOperand(0).getReg();
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_SWITCHS)
+                                     .addReg(RISCV::X1)
+                                     .addReg(TargetReg)
+                                     .addReg(RISCV::X0));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_RSTOID)
+                                     .addReg(RISCV::X10)
+                                     .addReg(RISCV::X10));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::CD_RSTOID)
+                                     .addReg(RISCV::X11)
+                                     .addReg(RISCV::X11));
+    return;
+  }
   case TargetOpcode::STACKMAP:
     return LowerSTACKMAP(*OutStreamer, SM, *MI);
   case TargetOpcode::PATCHPOINT:

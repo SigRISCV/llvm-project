@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CGBlocks.h"
+#include "CGCrypDom.h"
 #include "CGCXXABI.h"
 #include "CGCleanup.h"
 #include "CGDebugInfo.h"
@@ -1175,6 +1176,7 @@ Address CodeGenModule::createUnnamedGlobalFrom(const VarDecl &D,
     CacheEntry->setAlignment(Align.getAsAlign());
   }
 
+  recordCrypDomGlobal(&D, CacheEntry);
   return Address(CacheEntry, CacheEntry->getValueType(), Align);
 }
 
@@ -2037,6 +2039,14 @@ void CodeGenFunction::EmitAutoVarInit(const AutoVarEmission &emission) {
     }
   }
 
+  if (constant && emission.IsConstantAggregate &&
+      !crypdom_cg::isFunctionCrypDomSkipped(*this) &&
+      crypdom_cg::typeContainsProtectedSlots(CGM, type)) {
+    // Force element-wise aggregate initialization so protected pointers
+    // and __rand fields are stored with CrypDom encryption.
+    constant = nullptr;
+  }
+
   if (!constant) {
     if (trivialAutoVarInit !=
         LangOptions::TrivialAutoVarInitKind::Uninitialized) {
@@ -2061,7 +2071,10 @@ void CodeGenFunction::EmitAutoVarInit(const AutoVarEmission &emission) {
 
   if (!emission.IsConstantAggregate) {
     // For simple scalar/complex initialization, store the value directly.
-    LValue lv = MakeAddrLValue(Loc, type);
+    QualType InitTy = getLangOpts().CrypDom
+                          ? crypdom_cg::applyCrypDomDeclAttrs(getContext(), type, &D)
+                          : type;
+    LValue lv = MakeAddrLValue(Loc, InitTy);
     lv.setNonGC(true);
     return EmitStoreThroughLValue(RValue::get(constant), lv, true);
   }

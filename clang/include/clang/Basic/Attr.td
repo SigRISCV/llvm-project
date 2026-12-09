@@ -3230,6 +3230,20 @@ def NoDeref : TypeAttr {
   let Documentation = [NoDerefDocs];
 }
 
+def CrypDomRaw : DeclOrTypeAttr {
+  let Spellings = [GCC<"crypdom_raw">];
+  let Subjects = SubjectList<[Function, Var, Field, TypedefName, Record]>;
+  let Documentation = [Undocumented];
+  let SimpleHandler = 1;
+}
+
+def CrypDomRand : DeclOrTypeAttr {
+  let Spellings = [GCC<"crypdom_rand">];
+  let Subjects = SubjectList<[Var, Field, TypedefName]>;
+  let Documentation = [Undocumented];
+  let SimpleHandler = 1;
+}
+
 def CFIUncheckedCallee : TypeAttr {
   let Spellings = [Clang<"cfi_unchecked_callee">];
   let Documentation = [CFIUncheckedCalleeDocs];

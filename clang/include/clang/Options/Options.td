@@ -5736,6 +5736,24 @@ def mstack_protector_guard_reg_EQ : Joined<["-"], "mstack-protector-guard-reg=">
   Visibility<[ClangOption, CC1Option]>,
   HelpText<"Use the given reg for addressing the stack-protector guard">,
   MarshallingInfoString<CodeGenOpts<"StackProtectorGuardReg">>;
+defm crypdom : BoolMOption<"crypdom",
+  LangOpts<"CrypDom">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Enable CrypDom cryptographic data ownership protection">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Disable CrypDom cryptographic data ownership protection">>;
+def mcrypdom_spill_EQ : Joined<["-"], "mcrypdom-spill=">, Group<m_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"CrypDom spill protection mode: ptr-only (default) or all">,
+  MarshallingInfoString<CodeGenOpts<"CrypDomSpillMode">, [{"ptr-only"}]>;
+def mcrypdom_protect_data_EQ : Joined<["-"], "mcrypdom-protect-data=">, Group<m_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"CrypDom data protection mode: rand-only (default) or all-64bit">,
+  MarshallingInfoString<CodeGenOpts<"CrypDomProtectData">, [{"rand-only"}]>;
+def mcrypdom_fid_mode_EQ : Joined<["-"], "mcrypdom-fid-mode=">, Group<m_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"CrypDom FID assignment mode: role (default), per-field, or off">,
+  MarshallingInfoString<CodeGenOpts<"CrypDomFidMode">, [{"role"}]>;
 def mfentry : Flag<["-"], "mfentry">, HelpText<"Insert calls to fentry at function entry (x86/SystemZ only)">,
   Visibility<[ClangOption, CC1Option]>, Group<m_Group>,
   MarshallingInfoFlag<CodeGenOpts<"CallFEntry">>;

@@ -9332,6 +9332,14 @@ static SDValue lowerSelectToBinOp(SDNode *N, SelectionDAG &DAG,
   MVT VT = N->getSimpleValueType(0);
   SDLoc DL(N);
 
+  // CrypDom: bitwise AND/OR/XOR clear ShadowReg metadata. Never lower a 64-bit
+  // register select (e.g. `cond ? ptr : NULL`) into `-c & y` / `(c-1) & y`.
+  if (VT == MVT::i64 &&
+      RISCVMachineFunctionInfo::isCrypDomFunction(DAG.getMachineFunction()) &&
+      !(isa<ConstantSDNode>(TrueV) && isa<ConstantSDNode>(FalseV)) &&
+      !(TrueV.getOpcode() == ISD::SETCC && FalseV.getOpcode() == ISD::SETCC))
+    return SDValue();
+
   if (!Subtarget.hasConditionalMoveFusion()) {
     // (select c, -1, y) -> -c | y
     if (isAllOnesConstant(TrueV)) {
@@ -20908,7 +20916,11 @@ SDValue RISCVTargetLowering::PerformDAGCombine(SDNode *N,
       return DAG.getNode(RISCVISD::SELECT_CC, DL, N->getValueType(0),
                          {LHS, RHS, CC, TrueV, FalseV});
 
-    if (!Subtarget.hasConditionalMoveFusion()) {
+    bool SkipBitwiseSelectForCrypDom =
+        (VT == MVT::i64 &&
+         RISCVMachineFunctionInfo::isCrypDomFunction(DAG.getMachineFunction()) &&
+         !(isa<ConstantSDNode>(TrueV) && isa<ConstantSDNode>(FalseV)));
+    if (!Subtarget.hasConditionalMoveFusion() && !SkipBitwiseSelectForCrypDom) {
       // (select c, -1, y) -> -c | y
       if (isAllOnesConstant(TrueV)) {
         SDValue C = DAG.getSetCC(DL, VT, LHS, RHS, CCVal);
@@ -23624,6 +23636,35 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
                       CallConv == CallingConv::Fast ? CC_RISCV_FastCC
                                                     : CC_RISCV);
 
+  // CrypDom: detect calls from a protected CrypDom function to an external/
+  // __raw function or compiler libcall; these must use SWITCHS and cannot
+  // be tail-called (hardware restores CDCSR.EN=1 when returning to CD_EXIT_PC).
+  bool IsCrypDomRawCall = false;
+  if (Subtarget.hasVendorXCrypDom() && Subtarget.is64Bit()) {
+    const Function &CallerFn = MF.getFunction();
+    const Module *M = CallerFn.getParent();
+    bool ModCrypDom = false;
+    if (M) {
+      if (auto *MD = M->getModuleFlag("crypdom-enabled"))
+        if (auto *CI = mdconst::dyn_extract<ConstantInt>(MD))
+          ModCrypDom = !CI->isZero();
+    }
+    if (ModCrypDom && !CallerFn.hasFnAttribute("crypdom-raw")) {
+      if (CLI.CB && CLI.CB->hasFnAttr("crypdom-raw-call")) {
+        IsCrypDomRawCall = true;
+      } else if (auto *GA = dyn_cast<GlobalAddressSDNode>(Callee)) {
+        if (auto *CalleeFn = dyn_cast<Function>(GA->getGlobal())) {
+          if (CalleeFn->hasFnAttribute("crypdom-raw"))
+            IsCrypDomRawCall = true;
+        }
+      } else if (isa<ExternalSymbolSDNode>(Callee)) {
+        IsCrypDomRawCall = true;
+      }
+    }
+  }
+  if (IsCrypDomRawCall)
+    IsTailCall = false;
+
   // Check if it's really possible to do a tail call.
   if (IsTailCall)
     IsTailCall = isEligibleForTailCallOptimization(ArgCCInfo, CLI, MF, ArgLocs);
@@ -23875,7 +23916,10 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
     return Ret;
   }
 
-  unsigned CallOpc = NeedSWGuarded ? RISCVISD::SW_GUARDED_CALL : RISCVISD::CALL;
+  unsigned CallOpc = IsCrypDomRawCall
+                         ? RISCVISD::CD_SWITCHS_CALL
+                         : (NeedSWGuarded ? RISCVISD::SW_GUARDED_CALL
+                                          : RISCVISD::CALL);
   Chain = DAG.getNode(CallOpc, DL, NodeTys, Ops);
   if (CLI.CFIType)
     Chain.getNode()->setCFIType(CLI.CFIType->getZExtValue());

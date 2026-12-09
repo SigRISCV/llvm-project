@@ -871,6 +871,9 @@ public:
             VK == ELF::R_RISCV_TLSDESC_ADD_LO12);
   }
 
+  bool isSImm12Lsb000() const {
+    return isSImmPred([](int64_t Imm) { return isShiftedInt<9, 3>(Imm); });
+  }
   bool isSImm12Lsb00000() const {
     return isSImmPred([](int64_t Imm) { return isShiftedInt<7, 5>(Imm); });
   }
@@ -1607,6 +1610,10 @@ bool RISCVAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
     return generateImmOutOfRangeError(
         Operands, ErrorInfo, -(1 << 11), (1 << 11) - 2,
         "immediate must be a multiple of 2 bytes in the range");
+  case Match_InvalidSImm12Lsb000:
+    return generateImmOutOfRangeError(
+        Operands, ErrorInfo, -(1 << 11), (1 << 11) - 8,
+        "immediate must be a multiple of 8 bytes in the range");
   case Match_InvalidSImm12Lsb00000:
     return generateImmOutOfRangeError(
         Operands, ErrorInfo, -(1 << 11), (1 << 11) - 32,

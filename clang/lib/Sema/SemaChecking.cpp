@@ -18,6 +18,7 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/AttrIterator.h"
 #include "clang/AST/CharUnits.h"
+#include "clang/AST/CrypDomUtils.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclBase.h"
 #include "clang/AST/DeclCXX.h"
@@ -4189,6 +4190,29 @@ bool Sema::CheckFunctionCall(FunctionDecl *FDecl, CallExpr *TheCall,
   CheckAbsoluteValueFunction(TheCall, FDecl);
   CheckMaxUnsignedZero(TheCall, FDecl);
   CheckInfNaNFunction(TheCall, FDecl);
+
+  // CrypDom: warn if a non-__raw CrypDom function is passed as a callback
+  // to an external raw function (which executes with CDCSR.EN == 0).
+  if (getLangOpts().CrypDom && FDecl &&
+      crypdom::isExternalRawFunction(FDecl, SourceMgr) &&
+      !(FDecl->getIdentifier() &&
+        crypdom::isCrypDomCallbackSafeExtern(FDecl->getName()))) {
+    for (unsigned I = 0; I < NumArgs; ++I) {
+      const Expr *ArgE = Args[I]->IgnoreParenImpCasts();
+      if (const auto *UO = dyn_cast<UnaryOperator>(ArgE)) {
+        if (UO->getOpcode() == UO_AddrOf)
+          ArgE = UO->getSubExpr()->IgnoreParenImpCasts();
+      }
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(ArgE)) {
+        if (const auto *CalleeFn = dyn_cast<FunctionDecl>(DRE->getDecl())) {
+          if (!crypdom::isExternalRawFunction(CalleeFn, SourceMgr)) {
+            Diag(Args[I]->getExprLoc(), diag::warn_crypdom_raw_callback)
+                << CalleeFn << FDecl;
+          }
+        }
+      }
+    }
+  }
 
   if (getLangOpts().ObjC)
     ObjC().DiagnoseCStringFormatDirectiveInCFAPI(FDecl, Args, NumArgs);

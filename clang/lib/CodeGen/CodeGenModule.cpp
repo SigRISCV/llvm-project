@@ -16,7 +16,9 @@
 #include "CGCUDARuntime.h"
 #include "CGCXXABI.h"
 #include "CGCall.h"
+#include "CGCrypDom.h"
 #include "CGDebugInfo.h"
+#include "clang/AST/CrypDomUtils.h"
 #include "CGHLSLRuntime.h"
 #include "CGObjCRuntime.h"
 #include "CGOpenCLRuntime.h"
@@ -1008,6 +1010,7 @@ void CodeGenModule::Release() {
   });
   EmitCtorList(GlobalCtors, "llvm.global_ctors");
   EmitCtorList(GlobalDtors, "llvm.global_dtors");
+  crypdom_cg::finalizeCrypDomModule(*this, CrypDomGlobals);
   EmitGlobalAnnotations();
   EmitStaticExternCAliases();
   checkAliases();
@@ -2907,6 +2910,23 @@ void CodeGenModule::SetCommonAttributes(GlobalDecl GD, llvm::GlobalValue *GV) {
        (CodeGenOpts.KeepStaticConsts && VD->getStorageDuration() == SD_Static &&
         VD->getType().isConstQualified())))
     addUsedOrCompilerUsedGlobal(GV);
+
+  if (LangOpts.CrypDom && D) {
+    if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
+      if (auto *Fn = dyn_cast<llvm::Function>(GV)) {
+        if (crypdom::isExternalRawFunction(FD, Context.getSourceManager())) {
+          Fn->addFnAttr("crypdom-raw");
+          if (FD->hasAttr<CrypDomRawAttr>())
+            Fn->addFnAttr(llvm::Attribute::NoInline);
+        }
+      }
+    } else if (const auto *VD = dyn_cast<VarDecl>(D)) {
+      if (auto *GVar = dyn_cast<llvm::GlobalVariable>(GV)) {
+        if (crypdom::isExternalRawGlobal(VD, Context.getSourceManager()))
+          GVar->addAttribute("crypdom-raw");
+      }
+    }
+  }
 }
 
 bool CodeGenModule::GetCPUAndFeaturesAttributes(GlobalDecl GD,
@@ -3228,6 +3248,14 @@ void CodeGenModule::SetFunctionAttributes(GlobalDecl GD, llvm::Function *F,
 
   setLinkageForGV(F, FD);
   setGVProperties(F, FD);
+
+  if (LangOpts.CrypDom &&
+      crypdom::isExternalRawFunction(FD, Context.getSourceManager())) {
+    F->addFnAttr("crypdom-raw");
+    if (FD->hasAttr<CrypDomRawAttr>())
+      F->addFnAttr(llvm::Attribute::NoInline);
+  }
+
 
   // Setup target-specific attributes.
   if (!IsIncompleteFunction && F->isDeclaration())
@@ -5452,6 +5480,10 @@ CodeGenModule::GetOrCreateLLVMGlobal(StringRef MangledName, llvm::Type *Ty,
 
     setGVProperties(GV, D);
 
+    if (LangOpts.CrypDom &&
+        crypdom::isExternalRawGlobal(D, Context.getSourceManager()))
+      GV->addAttribute("crypdom-raw");
+
     // If required by the ABI, treat declarations of static data members with
     // inline initializers as definitions.
     if (getContext().isMSStaticDataMemberInlineDefinition(D)) {
@@ -6142,6 +6174,7 @@ void CodeGenModule::EmitGlobalVarDefinition(const VarDecl *D,
     EmitCXXGlobalVarDeclInitFunc(D, GV, NeedsGlobalCtor);
 
   SanitizerMD->reportGlobal(GV, *D, NeedsGlobalCtor);
+  recordCrypDomGlobal(D, GV);
 
   // Emit global variable debug information.
   if (CGDebugInfo *DI = getModuleDebugInfo())

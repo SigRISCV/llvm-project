@@ -15,7 +15,13 @@
 #include "MCTargetDesc/RISCVMatInt.h"
 #include "RISCV.h"
 #include "RISCVMachineFunctionInfo.h"
+#include "RISCVMachineFunctionInfo.h"
 #include "RISCVSubtarget.h"
+
+namespace llvm {
+RISCVMachineFunctionInfo::CrypDomRegClass
+classifyCrypDomVRegOnDemand(const MachineFunction &MF, Register VReg);
+} // namespace llvm
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
@@ -645,9 +651,34 @@ void RISCVInstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
   MachineFrameInfo &MFI = MF->getFrameInfo();
 
   unsigned Opcode;
+  bool IsCrypDomSpill = false;
+  uint64_t CrypDomFID = 3;
   if (RISCV::GPRRegClass.hasSubClassEq(RC)) {
     Opcode = RegInfo.getRegSizeInBits(RISCV::GPRRegClass) == 32 ? RISCV::SW
                                                                 : RISCV::SD;
+    Register QueryVReg = SrcReg.isVirtual() ? SrcReg : VReg;
+    bool IsCSRSpill = (Flags & (MachineInstr::FrameSetup | MachineInstr::FrameDestroy)) != 0;
+    if (Opcode == RISCV::SD && !IsCSRSpill &&
+        RISCVMachineFunctionInfo::isCrypDomFunction(*MF)) {
+      auto *RVFI = MF->getInfo<RISCVMachineFunctionInfo>();
+      auto RCCls = RVFI->getCrypDomSpillSlotClass(FI);
+      if (RCCls == RISCVMachineFunctionInfo::CrypDomRegClass::Unknown &&
+          QueryVReg.isVirtual()) {
+        RCCls = classifyCrypDomVRegOnDemand(*MF, QueryVReg);
+        RVFI->setCrypDomSpillSlotClass(FI, RCCls);
+      }
+      CrypDomFID = RISCVMachineFunctionInfo::getCrypDomSpillFID(*MF);
+      if (RCCls == RISCVMachineFunctionInfo::CrypDomRegClass::DomPtr) {
+        Opcode = RISCV::CD_SF_C;
+        IsCrypDomSpill = true;
+      } else if (RCCls == RISCVMachineFunctionInfo::CrypDomRegClass::RandData ||
+                 RISCVMachineFunctionInfo::isCrypDomSpillAll(*MF)) {
+        Opcode = RISCV::CD_SF_D;
+        IsCrypDomSpill = true;
+      }
+      if (IsCrypDomSpill && MFI.getObjectAlign(FI) < Align(8))
+        MFI.setObjectAlignment(FI, Align(8));
+    }
   } else if (RISCV::GPRF16RegClass.hasSubClassEq(RC)) {
     Opcode = RISCV::SH_INX;
   } else if (RISCV::GPRF32RegClass.hasSubClassEq(RC)) {
@@ -710,12 +741,13 @@ void RISCVInstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
         MachinePointerInfo::getFixedStack(*MF, FI), MachineMemOperand::MOStore,
         MFI.getObjectSize(FI), MFI.getObjectAlign(FI));
 
-    BuildMI(MBB, I, DebugLoc(), get(Opcode))
-        .addReg(SrcReg, getKillRegState(IsKill))
-        .addFrameIndex(FI)
-        .addImm(0)
-        .addMemOperand(MMO)
-        .setMIFlag(Flags);
+    MachineInstrBuilder MIB = BuildMI(MBB, I, DebugLoc(), get(Opcode))
+                                  .addReg(SrcReg, getKillRegState(IsKill))
+                                  .addFrameIndex(FI)
+                                  .addImm(0);
+    if (IsCrypDomSpill)
+      MIB.addImm(CrypDomFID);
+    MIB.addMemOperand(MMO).setMIFlag(Flags);
   }
 }
 
@@ -731,9 +763,34 @@ void RISCVInstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
       Flags & MachineInstr::FrameDestroy ? MBB.findDebugLoc(I) : DebugLoc();
 
   unsigned Opcode;
+  bool IsCrypDomSpill = false;
+  uint64_t CrypDomFID = 3;
   if (RISCV::GPRRegClass.hasSubClassEq(RC)) {
     Opcode = RegInfo.getRegSizeInBits(RISCV::GPRRegClass) == 32 ? RISCV::LW
                                                                 : RISCV::LD;
+    Register QueryVReg = DstReg.isVirtual() ? DstReg : VReg;
+    bool IsCSRReload = (Flags & (MachineInstr::FrameSetup | MachineInstr::FrameDestroy)) != 0;
+    if (Opcode == RISCV::LD && !IsCSRReload &&
+        RISCVMachineFunctionInfo::isCrypDomFunction(*MF)) {
+      auto *RVFI = MF->getInfo<RISCVMachineFunctionInfo>();
+      auto RCCls = RVFI->getCrypDomSpillSlotClass(FI);
+      if (RCCls == RISCVMachineFunctionInfo::CrypDomRegClass::Unknown &&
+          QueryVReg.isVirtual()) {
+        RCCls = classifyCrypDomVRegOnDemand(*MF, QueryVReg);
+        RVFI->setCrypDomSpillSlotClass(FI, RCCls);
+      }
+      CrypDomFID = RISCVMachineFunctionInfo::getCrypDomSpillFID(*MF);
+      if (RCCls == RISCVMachineFunctionInfo::CrypDomRegClass::DomPtr) {
+        Opcode = RISCV::CD_LF_C;
+        IsCrypDomSpill = true;
+      } else if (RCCls == RISCVMachineFunctionInfo::CrypDomRegClass::RandData ||
+                 RISCVMachineFunctionInfo::isCrypDomSpillAll(*MF)) {
+        Opcode = RISCV::CD_LF_D;
+        IsCrypDomSpill = true;
+      }
+      if (IsCrypDomSpill && MFI.getObjectAlign(FI) < Align(8))
+        MFI.setObjectAlignment(FI, Align(8));
+    }
   } else if (RISCV::GPRF16RegClass.hasSubClassEq(RC)) {
     Opcode = RISCV::LH_INX;
   } else if (RISCV::GPRF32RegClass.hasSubClassEq(RC)) {
@@ -795,11 +852,12 @@ void RISCVInstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
         MachinePointerInfo::getFixedStack(*MF, FI), MachineMemOperand::MOLoad,
         MFI.getObjectSize(FI), MFI.getObjectAlign(FI));
 
-    BuildMI(MBB, I, DL, get(Opcode), DstReg)
-        .addFrameIndex(FI)
-        .addImm(0)
-        .addMemOperand(MMO)
-        .setMIFlag(Flags);
+    MachineInstrBuilder MIB = BuildMI(MBB, I, DL, get(Opcode), DstReg)
+                                  .addFrameIndex(FI)
+                                  .addImm(0);
+    if (IsCrypDomSpill)
+      MIB.addImm(CrypDomFID);
+    MIB.addMemOperand(MMO).setMIFlag(Flags);
   }
 }
 std::optional<unsigned> getFoldedOpcode(MachineFunction &MF, MachineInstr &MI,
@@ -877,6 +935,19 @@ MachineInstr *RISCVInstrInfo::foldMemoryOperandImpl(
     MachineFunction &MF, MachineInstr &MI, ArrayRef<unsigned> Ops,
     MachineBasicBlock::iterator InsertPt, int FrameIndex, LiveIntervals *LIS,
     VirtRegMap *VRM) const {
+  if (RISCVMachineFunctionInfo::isCrypDomFunction(MF)) {
+    auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
+    auto SlotCls = RVFI->getCrypDomSpillSlotClass(FrameIndex);
+    if (SlotCls == RISCVMachineFunctionInfo::CrypDomRegClass::Unknown &&
+        Ops.size() == 1 && MI.getOperand(Ops[0]).isReg() &&
+        MI.getOperand(Ops[0]).getReg().isVirtual()) {
+      SlotCls = classifyCrypDomVRegOnDemand(MF, MI.getOperand(Ops[0]).getReg());
+    }
+    if (SlotCls == RISCVMachineFunctionInfo::CrypDomRegClass::DomPtr ||
+        SlotCls == RISCVMachineFunctionInfo::CrypDomRegClass::RandData ||
+        RISCVMachineFunctionInfo::isCrypDomSpillAll(MF))
+      return nullptr;
+  }
 
   std::optional<unsigned> LoadOpc = getFoldedOpcode(MF, MI, Ops, STI);
   if (!LoadOpc)

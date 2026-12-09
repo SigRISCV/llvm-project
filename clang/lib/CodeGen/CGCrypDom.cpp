@@ -1,0 +1,920 @@
+//===--- CGCrypDom.cpp - CrypDom CodeGen Helpers --------------------------===//
+//
+// Part of the CrypDom compiler (RISC-V cryptographic data ownership).
+//
+//===----------------------------------------------------------------------===//
+
+#include "CGCrypDom.h"
+#include "CodeGenFunction.h"
+#include "CodeGenModule.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/CrypDomUtils.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/RecordLayout.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
+#include "llvm/IR/Module.h"
+
+using namespace clang;
+using namespace clang::CodeGen;
+
+namespace clang::CodeGen::crypdom_cg {
+
+namespace {
+
+/// Compute (IsProtected, FormR, FID) for a single scalar QualType.
+bool classifyScalar(CodeGenModule &CGM, QualType Ty, const Decl *D,
+                    unsigned FieldIdxHint, uint32_t &FormR, uint32_t &FID) {
+  const ASTContext &Ctx = CGM.getContext();
+  llvm::StringRef FidMode = CGM.getCodeGenOpts().CrypDomFidMode;
+  bool ProtectAll64 =
+      (CGM.getCodeGenOpts().CrypDomProtectData == "all-64bit");
+
+  if (crypdom::isProtectedPointer(Ty, D)) {
+    FormR = 1;
+    uint32_t BaseFID = Ty->isFunctionPointerType() ? crypdom::FID_CP
+                                                   : crypdom::FID_DP;
+    if (FidMode == "off")
+      FID = 0;
+    else if (FidMode == "per-field" && FieldIdxHint > 0)
+      FID = ((FieldIdxHint * 3U + BaseFID) & 7U);
+    else
+      FID = BaseFID;
+    return true;
+  }
+
+  if (crypdom::isProtectedData(Ctx, Ty, D, ProtectAll64)) {
+    FormR = 0;
+    if (FidMode == "off")
+      FID = 0;
+    else if (FidMode == "per-field" && FieldIdxHint > 0)
+      FID = ((FieldIdxHint * 3U) & 7U);
+    else
+      FID = crypdom::FID_D;
+    return true;
+  }
+
+  return false;
+}
+
+void attachCrypDomMD(llvm::Instruction *I, uint32_t FormR, uint32_t FID) {
+  llvm::LLVMContext &Ctx = I->getContext();
+  llvm::Type *I32Ty = llvm::Type::getInt32Ty(Ctx);
+  llvm::Metadata *Ops[] = {
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32Ty, FormR)),
+      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(I32Ty, FID)),
+  };
+  I->setMetadata("crypdom", llvm::MDNode::get(Ctx, Ops));
+}
+
+/// Emit coalesced plain memcpy for gaps + tagged load/store for protected slots
+/// of a single element of size ElemSize.
+void emitElementCopy(CodeGenFunction &CGF, llvm::Value *DestI8,
+                     llvm::Value *SrcI8, uint64_t ElemSize,
+                     llvm::ArrayRef<ProtectedSlot> Slots, bool IsVolatile) {
+  auto &Builder = CGF.Builder;
+  llvm::Type *I8Ty = CGF.Int8Ty;
+  uint64_t CurOff = 0;
+
+  for (const ProtectedSlot &S : Slots) {
+    if (S.ByteOffset > CurOff) {
+      uint64_t Gap = S.ByteOffset - CurOff;
+      llvm::Value *D =
+          CurOff ? Builder.CreateConstInBoundsGEP1_64(I8Ty, DestI8, CurOff)
+                 : DestI8;
+      llvm::Value *SR =
+          CurOff ? Builder.CreateConstInBoundsGEP1_64(I8Ty, SrcI8, CurOff)
+                 : SrcI8;
+      llvm::Align SpanAlign = llvm::commonAlignment(llvm::Align(8), CurOff);
+      Builder.CreateMemCpy(D, SpanAlign, SR, SpanAlign, Gap, IsVolatile);
+    }
+
+    llvm::Value *DF =
+        S.ByteOffset
+            ? Builder.CreateConstInBoundsGEP1_64(I8Ty, DestI8, S.ByteOffset)
+            : DestI8;
+    llvm::Value *SF =
+        S.ByteOffset
+            ? Builder.CreateConstInBoundsGEP1_64(I8Ty, SrcI8, S.ByteOffset)
+            : SrcI8;
+    auto *LI = Builder.CreateAlignedLoad(S.IRTy, SF, llvm::Align(8), IsVolatile);
+    attachCrypDomMD(LI, S.FormR, S.FID);
+    auto *SI =
+        Builder.CreateAlignedStore(LI, DF, llvm::Align(8), IsVolatile);
+    attachCrypDomMD(SI, S.FormR, S.FID);
+    CurOff = S.ByteOffset + 8;
+  }
+
+  if (ElemSize > CurOff) {
+    uint64_t Tail = ElemSize - CurOff;
+    llvm::Value *D =
+        CurOff ? Builder.CreateConstInBoundsGEP1_64(I8Ty, DestI8, CurOff)
+               : DestI8;
+    llvm::Value *SR =
+        CurOff ? Builder.CreateConstInBoundsGEP1_64(I8Ty, SrcI8, CurOff)
+               : SrcI8;
+    llvm::Align SpanAlign = llvm::commonAlignment(llvm::Align(8), CurOff);
+    Builder.CreateMemCpy(D, SpanAlign, SR, SpanAlign, Tail, IsVolatile);
+  }
+}
+
+/// Emit zero initialization for one element: plain memset(0) on plain spans +
+/// tagged SF.C(null) / SF.D(0) on protected slots.
+void emitElementZeroInit(CodeGenFunction &CGF, llvm::Value *DestI8,
+                         uint64_t ElemSize,
+                         llvm::ArrayRef<ProtectedSlot> Slots,
+                         bool SkipPlainMemset = false) {
+  auto &Builder = CGF.Builder;
+  llvm::Type *I8Ty = CGF.Int8Ty;
+  llvm::Value *ZeroI8 = llvm::ConstantInt::get(I8Ty, 0);
+  uint64_t CurOff = 0;
+
+  for (const ProtectedSlot &S : Slots) {
+    if (!SkipPlainMemset && S.ByteOffset > CurOff) {
+      uint64_t Gap = S.ByteOffset - CurOff;
+      llvm::Value *D =
+          CurOff ? Builder.CreateConstInBoundsGEP1_64(I8Ty, DestI8, CurOff)
+                 : DestI8;
+      llvm::Align SpanAlign = llvm::commonAlignment(llvm::Align(8), CurOff);
+      Builder.CreateMemSet(D, ZeroI8, Gap, SpanAlign);
+    }
+
+    llvm::Value *DF =
+        S.ByteOffset
+            ? Builder.CreateConstInBoundsGEP1_64(I8Ty, DestI8, S.ByteOffset)
+            : DestI8;
+    llvm::Constant *ZeroVal = llvm::Constant::getNullValue(S.IRTy);
+    auto *SI = Builder.CreateAlignedStore(ZeroVal, DF, llvm::Align(8));
+    attachCrypDomMD(SI, S.FormR, S.FID);
+    CurOff = S.ByteOffset + 8;
+  }
+
+  if (!SkipPlainMemset && ElemSize > CurOff) {
+    uint64_t Tail = ElemSize - CurOff;
+    llvm::Value *D =
+        CurOff ? Builder.CreateConstInBoundsGEP1_64(I8Ty, DestI8, CurOff)
+               : DestI8;
+    llvm::Align SpanAlign = llvm::commonAlignment(llvm::Align(8), CurOff);
+    Builder.CreateMemSet(D, ZeroI8, Tail, SpanAlign);
+  }
+}
+
+/// Recover the concrete element QualType from a memcpy/memmove/memset argument
+/// expression by stripping implicit casts (e.g. `struct Node *` -> `void *`).
+QualType getMemOpElemType(const Expr *Arg) {
+  if (!Arg)
+    return QualType();
+  const Expr *Stripped = Arg->IgnoreParenImpCasts();
+  QualType T = Stripped->getType();
+  if (const auto *AT = T->getAsArrayTypeUnsafe())
+    T = AT->getElementType();
+  else if (T->isPointerType())
+    T = T->getPointeeType();
+  else
+    return QualType();
+
+  if (T.isNull() || T->isVoidType() || T->isIncompleteType() ||
+      T->isCharType() || crypdom::hasCrypDomRawType(T))
+    return QualType();
+  return T;
+}
+
+/// Extract the llvm::Constant at a specific byte offset inside an initializer.
+llvm::Constant *extractConstAtOffset(const llvm::DataLayout &DL,
+                                     llvm::Constant *C, uint64_t Off) {
+  if (!C || isa<llvm::UndefValue>(C) || isa<llvm::ConstantAggregateZero>(C))
+    return nullptr;
+
+  if (auto *CS = dyn_cast<llvm::ConstantStruct>(C)) {
+    const llvm::StructLayout *SL = DL.getStructLayout(CS->getType());
+    if (Off >= SL->getSizeInBytes())
+      return nullptr;
+    unsigned Idx = SL->getElementContainingOffset(Off);
+    uint64_t ElemOff = SL->getElementOffset(Idx);
+    return extractConstAtOffset(DL, CS->getOperand(Idx), Off - ElemOff);
+  }
+  if (auto *CA = dyn_cast<llvm::ConstantArray>(C)) {
+    uint64_t ElemSz = DL.getTypeAllocSize(CA->getType()->getElementType());
+    if (ElemSz == 0)
+      return nullptr;
+    uint64_t Idx = Off / ElemSz;
+    if (Idx >= CA->getNumOperands())
+      return nullptr;
+    return extractConstAtOffset(DL, CA->getOperand(Idx), Off % ElemSz);
+  }
+  if (Off == 0)
+    return C;
+  return nullptr;
+}
+
+/// Strip GEPs and pointer casts on a Constant to find its base GlobalValue.
+const llvm::GlobalValue *getUnderlyingGlobalValue(const llvm::Constant *C) {
+  while (C) {
+    if (const auto *GV = dyn_cast<llvm::GlobalValue>(C))
+      return GV;
+    if (const auto *CE = dyn_cast<llvm::ConstantExpr>(C)) {
+      unsigned Op = CE->getOpcode();
+      if (Op == llvm::Instruction::GetElementPtr ||
+          Op == llvm::Instruction::BitCast ||
+          Op == llvm::Instruction::AddrSpaceCast) {
+        C = CE->getOperand(0);
+        continue;
+      }
+    }
+    break;
+  }
+  return nullptr;
+}
+
+} // namespace
+
+bool isFunctionCrypDomSkipped(const CodeGenFunction &CGF) {
+  if (!CGF.getLangOpts().CrypDom)
+    return true;
+  if (CGF.CurFuncDecl && CGF.CurFuncDecl->hasAttr<CrypDomRawAttr>())
+    return true;
+  return false;
+}
+
+QualType applyCrypDomDeclAttrs(const ASTContext &Ctx, QualType T,
+                               const Decl *D) {
+  if (!D || T.isNull())
+    return T;
+  bool IsRawDecl = D->hasAttr<CrypDomRawAttr>();
+  if (!IsRawDecl) {
+    if (const auto *VD = dyn_cast<VarDecl>(D))
+      IsRawDecl = crypdom::isExternalRawGlobal(VD, Ctx.getSourceManager());
+    else if (const auto *FD = dyn_cast<FieldDecl>(D)) {
+      const RecordDecl *RD = FD->getParent();
+      if (RD && (RD->hasAttr<CrypDomRawAttr>() ||
+                 (RD->getLocation().isValid() &&
+                  Ctx.getSourceManager().isInSystemHeader(RD->getLocation()))))
+        IsRawDecl = true;
+    }
+  }
+  if (IsRawDecl && !crypdom::hasCrypDomRawType(T))
+    T = Ctx.getAttributedType(attr::CrypDomRaw, T, T);
+  if (D->hasAttr<CrypDomRandAttr>() && !crypdom::hasCrypDomRandType(T))
+    T = Ctx.getAttributedType(attr::CrypDomRand, T, T);
+  return T;
+}
+
+void collectProtectedSlots(CodeGenModule &CGM, QualType Ty, uint64_t BaseOff,
+                           llvm::SmallVectorImpl<ProtectedSlot> &Out,
+                           unsigned FieldIdxHint) {
+  if (Ty.isNull() || Ty->isIncompleteType() || crypdom::hasCrypDomRawType(Ty))
+    return;
+
+  const ASTContext &Ctx = CGM.getContext();
+
+  // Arrays (constant size)
+  if (const auto *CAT = Ctx.getAsConstantArrayType(Ty)) {
+    uint64_t NumElts = CAT->getZExtSize();
+    if (NumElts == 0)
+      return;
+    QualType ElemTy = CAT->getElementType();
+    uint64_t ElemSize = Ctx.getTypeSizeInChars(ElemTy).getQuantity();
+    // Probe one element first; if it has no protected slots, skip entire array!
+    llvm::SmallVector<ProtectedSlot, 8> ElemSlots;
+    collectProtectedSlots(CGM, ElemTy, 0, ElemSlots, FieldIdxHint);
+    if (ElemSlots.empty())
+      return;
+    Out.reserve(Out.size() + NumElts * ElemSlots.size());
+    for (uint64_t I = 0; I < NumElts; ++I) {
+      for (const ProtectedSlot &S : ElemSlots) {
+        Out.push_back(
+            {BaseOff + I * ElemSize + S.ByteOffset, S.FormR, S.FID, S.IRTy});
+      }
+    }
+    return;
+  }
+
+  // Records (struct / union)
+  if (const auto *RD = Ty->getAsRecordDecl()) {
+    if (!RD->isCompleteDefinition() || RD->hasAttr<CrypDomRawAttr>() ||
+        (RD->getLocation().isValid() &&
+         Ctx.getSourceManager().isInSystemHeader(RD->getLocation())))
+      return;
+    if (RD->isUnion()) {
+      // For unions: only classify as protected if ALL non-bitfield members
+      // agree on pointer type (e.g. union of typed pointers); otherwise keep
+      // plain byte copy so active-member ambiguity does not corrupt data.
+      bool HasMember = false;
+      bool AllPtr = true;
+      for (const FieldDecl *FD : RD->fields()) {
+        if (FD->isBitField()) {
+          AllPtr = false;
+          break;
+        }
+        HasMember = true;
+        if (!crypdom::isProtectedPointer(FD->getType(), FD)) {
+          AllPtr = false;
+          break;
+        }
+      }
+      if (HasMember && AllPtr && (BaseOff % 8 == 0)) {
+        llvm::Type *PtrTy = llvm::PointerType::getUnqual(CGM.getLLVMContext());
+        uint32_t FID = (CGM.getCodeGenOpts().CrypDomFidMode == "off")
+                           ? 0U
+                           : static_cast<uint32_t>(crypdom::FID_DP);
+        Out.push_back({BaseOff, 1, FID, PtrTy});
+      }
+      return;
+    }
+
+    const ASTRecordLayout &Layout = Ctx.getASTRecordLayout(RD);
+    unsigned FIdx = 0;
+    for (const FieldDecl *FD : RD->fields()) {
+      uint64_t OffBits = Layout.getFieldOffset(FIdx);
+      ++FIdx;
+      if (FD->isBitField() || (OffBits % 8) != 0)
+        continue;
+      QualType FTy = applyCrypDomDeclAttrs(Ctx, FD->getType(), FD);
+      collectProtectedSlots(CGM, FTy, BaseOff + (OffBits / 8), Out, FIdx);
+    }
+    return;
+  }
+
+  // Scalar leaf
+  if ((BaseOff % 8) != 0)
+    return;
+  uint32_t FormR = 0, FID = 0;
+  if (classifyScalar(CGM, Ty, nullptr, FieldIdxHint, FormR, FID)) {
+    llvm::Type *IRTy =
+        FormR ? static_cast<llvm::Type *>(
+                    llvm::PointerType::getUnqual(CGM.getLLVMContext()))
+              : CGM.getTypes().ConvertTypeForMem(Ty);
+    if (!IRTy || (!IRTy->isPointerTy() &&
+                  CGM.getDataLayout().getTypeSizeInBits(IRTy) != 64))
+      IRTy = llvm::Type::getInt64Ty(CGM.getLLVMContext());
+    Out.push_back({BaseOff, FormR, FID, IRTy});
+  }
+}
+
+bool typeContainsProtectedSlots(CodeGenModule &CGM, QualType Ty) {
+  if (Ty.isNull() || Ty->isIncompleteType() || crypdom::hasCrypDomRawType(Ty))
+    return false;
+  const ASTContext &Ctx = CGM.getContext();
+  if (const auto *CAT = Ctx.getAsConstantArrayType(Ty))
+    return CAT->getZExtSize() > 0 &&
+           typeContainsProtectedSlots(CGM, CAT->getElementType());
+  if (const auto *RD = Ty->getAsRecordDecl()) {
+    if (!RD->isCompleteDefinition() || RD->hasAttr<CrypDomRawAttr>() ||
+        (RD->getLocation().isValid() &&
+         Ctx.getSourceManager().isInSystemHeader(RD->getLocation())))
+      return false;
+    if (RD->isUnion()) {
+      bool HasMember = false;
+      for (const FieldDecl *FD : RD->fields()) {
+        if (FD->isBitField() || !crypdom::isProtectedPointer(FD->getType(), FD))
+          return false;
+        HasMember = true;
+      }
+      return HasMember;
+    }
+    for (const FieldDecl *FD : RD->fields()) {
+      if (FD->isBitField())
+        continue;
+      QualType FTy = applyCrypDomDeclAttrs(Ctx, FD->getType(), FD);
+      if (typeContainsProtectedSlots(CGM, FTy))
+        return true;
+    }
+    return false;
+  }
+  uint32_t FormR = 0, FID = 0;
+  return classifyScalar(CGM, Ty, nullptr, 0, FormR, FID);
+}
+
+void decorateCrypDomLoad(CodeGenFunction &CGF, llvm::LoadInst *LI,
+                         QualType Ty) {
+  if (!LI || isFunctionCrypDomSkipped(CGF))
+    return;
+  if (LI->getAlign().value() < 8)
+    return;
+  uint32_t FormR = 0, FID = 0;
+  if (classifyScalar(CGF.CGM, Ty, nullptr, 0, FormR, FID))
+    attachCrypDomMD(LI, FormR, FID);
+}
+
+void decorateCrypDomStore(CodeGenFunction &CGF, llvm::StoreInst *SI,
+                          QualType Ty) {
+  if (!SI || isFunctionCrypDomSkipped(CGF))
+    return;
+  if (SI->getAlign().value() < 8)
+    return;
+  uint32_t FormR = 0, FID = 0;
+  if (classifyScalar(CGF.CGM, Ty, nullptr, 0, FormR, FID))
+    attachCrypDomMD(SI, FormR, FID);
+}
+
+bool tryEmitCrypDomAggregateCopy(CodeGenFunction &CGF, LValue Dest, LValue Src,
+                                 QualType Ty, bool IsVolatile) {
+  if (isFunctionCrypDomSkipped(CGF) || crypdom::hasCrypDomRawType(Ty))
+    return false;
+
+  llvm::SmallVector<ProtectedSlot, 16> Slots;
+  collectProtectedSlots(CGF.CGM, Ty, 0, Slots);
+  if (Slots.empty())
+    return false;
+
+  uint64_t TotalSize = CGF.getContext().getTypeSizeInChars(Ty).getQuantity();
+  llvm::Value *DestI8 = Dest.getAddress().emitRawPointer(CGF);
+  llvm::Value *SrcI8 = Src.getAddress().emitRawPointer(CGF);
+  emitElementCopy(CGF, DestI8, SrcI8, TotalSize, Slots, IsVolatile);
+  return true;
+}
+
+bool tryEmitCrypDomNullInit(CodeGenFunction &CGF, Address DestPtr,
+                            QualType Ty) {
+  if (isFunctionCrypDomSkipped(CGF) || crypdom::hasCrypDomRawType(Ty))
+    return false;
+  if (Ty->isVariableArrayType() || Ty->isIncompleteType())
+    return false;
+
+  // For large constant arrays (e.g. `struct Node arr[1024] = {0};`), avoid
+  // unrolling 1024 times: emit a clean loop over elements!
+  const ASTContext &Ctx = CGF.getContext();
+  if (const auto *CAT = Ctx.getAsConstantArrayType(Ty)) {
+    uint64_t NumElts = CAT->getZExtSize();
+    QualType ElemTy = CAT->getElementType();
+    if (NumElts > 4 && typeContainsProtectedSlots(CGF.CGM, ElemTy)) {
+      llvm::SmallVector<ProtectedSlot, 16> ElemSlots;
+      collectProtectedSlots(CGF.CGM, ElemTy, 0, ElemSlots);
+      uint64_t ElemSize = Ctx.getTypeSizeInChars(ElemTy).getQuantity();
+      if (!ElemSlots.empty() && ElemSize > 0) {
+        auto &Builder = CGF.Builder;
+        llvm::Value *BaseI8 = DestPtr.emitRawPointer(CGF);
+        llvm::BasicBlock *EntryBB = Builder.GetInsertBlock();
+        llvm::BasicBlock *LoopBB = CGF.createBasicBlock("crypdom.zero.loop");
+        llvm::BasicBlock *EndBB = CGF.createBasicBlock("crypdom.zero.end");
+        Builder.CreateBr(LoopBB);
+        CGF.EmitBlock(LoopBB);
+        llvm::PHINode *Idx = Builder.CreatePHI(CGF.Int64Ty, 2, "cd.idx");
+        Idx->addIncoming(llvm::ConstantInt::get(CGF.Int64Ty, 0), EntryBB);
+        llvm::Value *ByteOff =
+            Builder.CreateMul(Idx, llvm::ConstantInt::get(CGF.Int64Ty, ElemSize));
+        llvm::Value *CurPtr = Builder.CreateInBoundsGEP(CGF.Int8Ty, BaseI8, ByteOff);
+        emitElementZeroInit(CGF, CurPtr, ElemSize, ElemSlots);
+        llvm::Value *NextIdx =
+            Builder.CreateAdd(Idx, llvm::ConstantInt::get(CGF.Int64Ty, 1));
+        Idx->addIncoming(NextIdx, Builder.GetInsertBlock());
+        llvm::Value *Cond = Builder.CreateICmpULT(
+            NextIdx, llvm::ConstantInt::get(CGF.Int64Ty, NumElts));
+        Builder.CreateCondBr(Cond, LoopBB, EndBB);
+        CGF.EmitBlock(EndBB);
+        return true;
+      }
+    }
+  }
+
+  llvm::SmallVector<ProtectedSlot, 16> Slots;
+  collectProtectedSlots(CGF.CGM, Ty, 0, Slots);
+  if (Slots.empty())
+    return false;
+
+  uint64_t TotalSize = Ctx.getTypeSizeInChars(Ty).getQuantity();
+  llvm::Value *DestI8 = DestPtr.emitRawPointer(CGF);
+  emitElementZeroInit(CGF, DestI8, TotalSize, Slots);
+  return true;
+}
+
+bool tryEmitCrypDomMemCopy(CodeGenFunction &CGF, const CallExpr *E,
+                           Address Dest, Address Src, llvm::Value *SizeVal,
+                           bool IsMove) {
+  if (isFunctionCrypDomSkipped(CGF) || !E || E->getNumArgs() < 3)
+    return false;
+
+  QualType ElemTy = getMemOpElemType(E->getArg(0));
+  if (ElemTy.isNull() || !typeContainsProtectedSlots(CGF.CGM, ElemTy))
+    ElemTy = getMemOpElemType(E->getArg(1));
+  if (ElemTy.isNull())
+    return false;
+
+  llvm::SmallVector<ProtectedSlot, 16> Slots;
+  collectProtectedSlots(CGF.CGM, ElemTy, 0, Slots);
+  if (Slots.empty())
+    return false;
+
+  uint64_t ElemSize = CGF.getContext().getTypeSizeInChars(ElemTy).getQuantity();
+  if (ElemSize == 0)
+    return false;
+
+  auto &Builder = CGF.Builder;
+  llvm::Value *DestI8 = Dest.emitRawPointer(CGF);
+  llvm::Value *SrcI8 = Src.emitRawPointer(CGF);
+
+  // Fast path: non-overlapping constant multiple <= 4 elements -> unroll!
+  if (!IsMove) {
+    if (auto *CI = dyn_cast<llvm::ConstantInt>(SizeVal)) {
+      uint64_t Bytes = CI->getZExtValue();
+      if (Bytes % ElemSize == 0 && (Bytes / ElemSize) <= 4) {
+        uint64_t Count = Bytes / ElemSize;
+        for (uint64_t K = 0; K < Count; ++K) {
+          llvm::Value *D =
+              K ? Builder.CreateConstInBoundsGEP1_64(CGF.Int8Ty, DestI8,
+                                                     K * ElemSize)
+                : DestI8;
+          llvm::Value *S =
+              K ? Builder.CreateConstInBoundsGEP1_64(CGF.Int8Ty, SrcI8,
+                                                     K * ElemSize)
+                : SrcI8;
+          emitElementCopy(CGF, D, S, ElemSize, Slots, false);
+        }
+        return true;
+      }
+    }
+  }
+
+  llvm::Value *Size64 = Builder.CreateZExtOrTrunc(SizeVal, CGF.Int64Ty);
+  llvm::Value *ElemSzV = llvm::ConstantInt::get(CGF.Int64Ty, ElemSize);
+  llvm::Value *Count = Builder.CreateUDiv(Size64, ElemSzV, "cd.cnt");
+  llvm::Value *CoveredBytes = Builder.CreateMul(Count, ElemSzV);
+  llvm::Value *RemBytes = Builder.CreateSub(Size64, CoveredBytes);
+  llvm::Value *Zero64 = llvm::ConstantInt::get(CGF.Int64Ty, 0);
+  llvm::Value *One64 = llvm::ConstantInt::get(CGF.Int64Ty, 1);
+
+  auto EmitFwdLoop = [&](llvm::BasicBlock *AfterBB) {
+    llvm::BasicBlock *CheckBB = CGF.createBasicBlock("cd.mcpy.fwd.chk");
+    llvm::BasicBlock *BodyBB = CGF.createBasicBlock("cd.mcpy.fwd.body");
+    llvm::BasicBlock *PreBB = Builder.GetInsertBlock();
+    Builder.CreateBr(CheckBB);
+    CGF.EmitBlock(CheckBB);
+    llvm::PHINode *I = Builder.CreatePHI(CGF.Int64Ty, 2, "cd.i");
+    I->addIncoming(Zero64, PreBB);
+    Builder.CreateCondBr(Builder.CreateICmpULT(I, Count), BodyBB, AfterBB);
+    CGF.EmitBlock(BodyBB);
+    llvm::Value *Off = Builder.CreateMul(I, ElemSzV);
+    llvm::Value *DP = Builder.CreateInBoundsGEP(CGF.Int8Ty, DestI8, Off);
+    llvm::Value *SP = Builder.CreateInBoundsGEP(CGF.Int8Ty, SrcI8, Off);
+    emitElementCopy(CGF, DP, SP, ElemSize, Slots, false);
+    llvm::Value *NextI = Builder.CreateAdd(I, One64);
+    I->addIncoming(NextI, Builder.GetInsertBlock());
+    Builder.CreateBr(CheckBB);
+  };
+
+  llvm::BasicBlock *TailBB = CGF.createBasicBlock("cd.mcpy.tail");
+  if (!IsMove) {
+    EmitFwdLoop(TailBB);
+  } else {
+    // memmove: choose backward loop if Dest > Src, else forward loop.
+    llvm::Value *DInt = Builder.CreatePtrToInt(DestI8, CGF.Int64Ty);
+    llvm::Value *SInt = Builder.CreatePtrToInt(SrcI8, CGF.Int64Ty);
+    llvm::Value *NeedBwd = Builder.CreateICmpUGT(DInt, SInt);
+    llvm::BasicBlock *FwdEntry = CGF.createBasicBlock("cd.mmove.fwd");
+    llvm::BasicBlock *BwdEntry = CGF.createBasicBlock("cd.mmove.bwd");
+    Builder.CreateCondBr(NeedBwd, BwdEntry, FwdEntry);
+
+    CGF.EmitBlock(FwdEntry);
+    EmitFwdLoop(TailBB);
+
+    CGF.EmitBlock(BwdEntry);
+    llvm::BasicBlock *BwdChk = CGF.createBasicBlock("cd.mmove.bwd.chk");
+    llvm::BasicBlock *BwdBody = CGF.createBasicBlock("cd.mmove.bwd.body");
+    Builder.CreateBr(BwdChk);
+    CGF.EmitBlock(BwdChk);
+    llvm::PHINode *J = Builder.CreatePHI(CGF.Int64Ty, 2, "cd.j");
+    J->addIncoming(Count, BwdEntry);
+    Builder.CreateCondBr(Builder.CreateICmpUGT(J, Zero64), BwdBody, TailBB);
+    CGF.EmitBlock(BwdBody);
+    llvm::Value *Idx = Builder.CreateSub(J, One64);
+    llvm::Value *Off = Builder.CreateMul(Idx, ElemSzV);
+    llvm::Value *DP = Builder.CreateInBoundsGEP(CGF.Int8Ty, DestI8, Off);
+    llvm::Value *SP = Builder.CreateInBoundsGEP(CGF.Int8Ty, SrcI8, Off);
+    emitElementCopy(CGF, DP, SP, ElemSize, Slots, false);
+    J->addIncoming(Idx, Builder.GetInsertBlock());
+    Builder.CreateBr(BwdChk);
+  }
+
+  CGF.EmitBlock(TailBB);
+  llvm::BasicBlock *RemBB = CGF.createBasicBlock("cd.mcpy.rem");
+  llvm::BasicBlock *DoneBB = CGF.createBasicBlock("cd.mcpy.done");
+  Builder.CreateCondBr(Builder.CreateICmpNE(RemBytes, Zero64), RemBB, DoneBB);
+  CGF.EmitBlock(RemBB);
+  llvm::Value *DTail = Builder.CreateInBoundsGEP(CGF.Int8Ty, DestI8, CoveredBytes);
+  llvm::Value *STail = Builder.CreateInBoundsGEP(CGF.Int8Ty, SrcI8, CoveredBytes);
+  if (IsMove)
+    Builder.CreateMemMove(DTail, llvm::MaybeAlign(1), STail,
+                          llvm::MaybeAlign(1), RemBytes);
+  else
+    Builder.CreateMemCpy(DTail, llvm::MaybeAlign(1), STail, llvm::MaybeAlign(1),
+                         RemBytes);
+  Builder.CreateBr(DoneBB);
+  CGF.EmitBlock(DoneBB);
+  return true;
+}
+
+bool tryEmitCrypDomMemSet(CodeGenFunction &CGF, const CallExpr *E, Address Dest,
+                          llvm::Value *ByteVal, llvm::Value *SizeVal) {
+  if (isFunctionCrypDomSkipped(CGF) || !E || E->getNumArgs() < 3)
+    return false;
+
+  // Only rewrite memset(..., 0, ...) into encrypted NULL / encrypted 0 stores.
+  auto *ByteCI = dyn_cast<llvm::ConstantInt>(ByteVal);
+  if (!ByteCI || !ByteCI->isZero())
+    return false;
+
+  QualType ElemTy = getMemOpElemType(E->getArg(0));
+  if (ElemTy.isNull())
+    return false;
+
+  llvm::SmallVector<ProtectedSlot, 16> Slots;
+  collectProtectedSlots(CGF.CGM, ElemTy, 0, Slots);
+  if (Slots.empty())
+    return false;
+
+  uint64_t ElemSize = CGF.getContext().getTypeSizeInChars(ElemTy).getQuantity();
+  if (ElemSize == 0)
+    return false;
+
+  auto &Builder = CGF.Builder;
+  llvm::Value *DestI8 = Dest.emitRawPointer(CGF);
+
+  if (auto *CI = dyn_cast<llvm::ConstantInt>(SizeVal)) {
+    uint64_t Bytes = CI->getZExtValue();
+    if (Bytes % ElemSize == 0 && (Bytes / ElemSize) <= 4) {
+      uint64_t Count = Bytes / ElemSize;
+      for (uint64_t K = 0; K < Count; ++K) {
+        llvm::Value *D =
+            K ? Builder.CreateConstInBoundsGEP1_64(CGF.Int8Ty, DestI8,
+                                                   K * ElemSize)
+              : DestI8;
+        emitElementZeroInit(CGF, D, ElemSize, Slots);
+      }
+      return true;
+    }
+  }
+
+  llvm::Value *Size64 = Builder.CreateZExtOrTrunc(SizeVal, CGF.Int64Ty);
+  llvm::Value *ElemSzV = llvm::ConstantInt::get(CGF.Int64Ty, ElemSize);
+  llvm::Value *Count = Builder.CreateUDiv(Size64, ElemSzV, "cd.cnt");
+  llvm::Value *CoveredBytes = Builder.CreateMul(Count, ElemSzV);
+  llvm::Value *RemBytes = Builder.CreateSub(Size64, CoveredBytes);
+  llvm::Value *Zero64 = llvm::ConstantInt::get(CGF.Int64Ty, 0);
+  llvm::Value *One64 = llvm::ConstantInt::get(CGF.Int64Ty, 1);
+
+  llvm::BasicBlock *PreBB = Builder.GetInsertBlock();
+  llvm::BasicBlock *ChkBB = CGF.createBasicBlock("cd.mset.chk");
+  llvm::BasicBlock *BodyBB = CGF.createBasicBlock("cd.mset.body");
+  llvm::BasicBlock *TailBB = CGF.createBasicBlock("cd.mset.tail");
+  Builder.CreateBr(ChkBB);
+  CGF.EmitBlock(ChkBB);
+  llvm::PHINode *I = Builder.CreatePHI(CGF.Int64Ty, 2, "cd.i");
+  I->addIncoming(Zero64, PreBB);
+  Builder.CreateCondBr(Builder.CreateICmpULT(I, Count), BodyBB, TailBB);
+  CGF.EmitBlock(BodyBB);
+  llvm::Value *Off = Builder.CreateMul(I, ElemSzV);
+  llvm::Value *DP = Builder.CreateInBoundsGEP(CGF.Int8Ty, DestI8, Off);
+  emitElementZeroInit(CGF, DP, ElemSize, Slots);
+  llvm::Value *NextI = Builder.CreateAdd(I, One64);
+  I->addIncoming(NextI, Builder.GetInsertBlock());
+  Builder.CreateBr(ChkBB);
+
+  CGF.EmitBlock(TailBB);
+  llvm::BasicBlock *RemBB = CGF.createBasicBlock("cd.mset.rem");
+  llvm::BasicBlock *DoneBB = CGF.createBasicBlock("cd.mset.done");
+  Builder.CreateCondBr(Builder.CreateICmpNE(RemBytes, Zero64), RemBB, DoneBB);
+  CGF.EmitBlock(RemBB);
+  llvm::Value *DTail = Builder.CreateInBoundsGEP(CGF.Int8Ty, DestI8, CoveredBytes);
+  Builder.CreateMemSet(DTail, ByteVal, RemBytes, llvm::MaybeAlign(1));
+  Builder.CreateBr(DoneBB);
+  CGF.EmitBlock(DoneBB);
+  return true;
+}
+
+void maybeEmitCrypDomCallocInit(CodeGenFunction &CGF, llvm::Value *PtrVal,
+                                QualType DestPtrTy) {
+  if (isFunctionCrypDomSkipped(CGF) || !PtrVal || !DestPtrTy->isPointerType() ||
+      crypdom::hasCrypDomRawType(DestPtrTy))
+    return;
+  auto *CI = dyn_cast<llvm::CallInst>(PtrVal);
+  if (!CI || CI->arg_size() != 2)
+    return;
+  const llvm::Function *Callee = CI->getCalledFunction();
+  if (!Callee || Callee->getName() != "calloc")
+    return;
+
+  QualType ElemTy = DestPtrTy->getPointeeType();
+  if (ElemTy.isNull() || ElemTy->isVoidType() || ElemTy->isIncompleteType() ||
+      ElemTy->isCharType() || crypdom::hasCrypDomRawType(ElemTy))
+    return;
+
+  llvm::SmallVector<ProtectedSlot, 16> Slots;
+  collectProtectedSlots(CGF.CGM, ElemTy, 0, Slots);
+  if (Slots.empty())
+    return;
+
+  uint64_t ElemSize = CGF.getContext().getTypeSizeInChars(ElemTy).getQuantity();
+  if (ElemSize == 0)
+    return;
+
+  // calloc already zeroed all plain bytes; only initialize protected slots
+  // when PtrVal != NULL. Note: EarlyLower wraps CallInst(@calloc) with SETOID
+  // and RAUW's all uses of CI, so PtrVal below will automatically carry the
+  // fresh heap OID before these encrypted-NULL / encrypted-0 stores execute!
+  auto &Builder = CGF.Builder;
+  llvm::Value *IsNotNull = Builder.CreateIsNotNull(PtrVal, "cd.calloc.nonnull");
+  llvm::BasicBlock *InitBB = CGF.createBasicBlock("cd.calloc.init");
+  llvm::BasicBlock *DoneBB = CGF.createBasicBlock("cd.calloc.done");
+  Builder.CreateCondBr(IsNotNull, InitBB, DoneBB);
+
+  CGF.EmitBlock(InitBB);
+  llvm::Value *Nmemb = Builder.CreateZExtOrTrunc(CI->getArgOperand(0), CGF.Int64Ty);
+  llvm::Value *Sz = Builder.CreateZExtOrTrunc(CI->getArgOperand(1), CGF.Int64Ty);
+  llvm::Value *TotalBytes = Builder.CreateMul(Nmemb, Sz);
+  llvm::Value *ElemSzV = llvm::ConstantInt::get(CGF.Int64Ty, ElemSize);
+  llvm::Value *Count = Builder.CreateUDiv(TotalBytes, ElemSzV);
+  llvm::Value *Zero64 = llvm::ConstantInt::get(CGF.Int64Ty, 0);
+  llvm::Value *One64 = llvm::ConstantInt::get(CGF.Int64Ty, 1);
+
+  llvm::BasicBlock *ChkBB = CGF.createBasicBlock("cd.calloc.chk");
+  llvm::BasicBlock *BodyBB = CGF.createBasicBlock("cd.calloc.body");
+  Builder.CreateBr(ChkBB);
+  CGF.EmitBlock(ChkBB);
+  llvm::PHINode *I = Builder.CreatePHI(CGF.Int64Ty, 2, "cd.ci");
+  I->addIncoming(Zero64, InitBB);
+  Builder.CreateCondBr(Builder.CreateICmpULT(I, Count), BodyBB, DoneBB);
+  CGF.EmitBlock(BodyBB);
+  llvm::Value *Off = Builder.CreateMul(I, ElemSzV);
+  llvm::Value *DP = Builder.CreateInBoundsGEP(CGF.Int8Ty, PtrVal, Off);
+  emitElementZeroInit(CGF, DP, ElemSize, Slots, /*SkipPlainMemset=*/true);
+  llvm::Value *NextI = Builder.CreateAdd(I, One64);
+  I->addIncoming(NextI, Builder.GetInsertBlock());
+  Builder.CreateBr(ChkBB);
+
+  CGF.EmitBlock(DoneBB);
+}
+
+void finalizeCrypDomModule(
+    CodeGenModule &CGM,
+    llvm::ArrayRef<std::pair<const VarDecl *, llvm::GlobalVariable *>> Globals) {
+  if (!CGM.getLangOpts().CrypDom)
+    return;
+
+  llvm::Module &M = CGM.getModule();
+  llvm::LLVMContext &Ctx = CGM.getLLVMContext();
+
+  // Emit CrypDom module flags for mid-end & backend passes.
+  if (!M.getModuleFlag("crypdom-enabled"))
+    M.addModuleFlag(llvm::Module::Override, "crypdom-enabled", 1U);
+  if (!M.getModuleFlag("crypdom-spill-mode"))
+    M.addModuleFlag(llvm::Module::Override, "crypdom-spill-mode",
+                    llvm::MDString::get(Ctx, CGM.getCodeGenOpts().CrypDomSpillMode));
+  if (!M.getModuleFlag("crypdom-protect-data"))
+    M.addModuleFlag(llvm::Module::Override, "crypdom-protect-data",
+                    llvm::MDString::get(Ctx, CGM.getCodeGenOpts().CrypDomProtectData));
+  if (!M.getModuleFlag("crypdom-fid-mode"))
+    M.addModuleFlag(llvm::Module::Override, "crypdom-fid-mode",
+                    llvm::MDString::get(Ctx, CGM.getCodeGenOpts().CrypDomFidMode));
+
+  // Build 32-byte .crypdom_meta records matching LLD CrypDomSection::kInputEntrySize:
+  //   struct { ptr field_addr, ptr owner_sym, ptr target_sym,
+  //            i8 fid, i8 form_r, i8 owner_kind, i8 target_kind, i32 count }
+  // owner_kind:  0=PC_GOT, 1=OBJ, 2=TLS
+  // target_kind: 0=NONE,   1=OBJ, 2=FUNC, 3=RAW
+  llvm::Type *PtrTy = llvm::PointerType::getUnqual(Ctx);
+  llvm::Type *I8Ty = llvm::Type::getInt8Ty(Ctx);
+  llvm::Type *I32Ty = llvm::Type::getInt32Ty(Ctx);
+  llvm::Type *I64Ty = llvm::Type::getInt64Ty(Ctx);
+  llvm::StructType *RecTy = llvm::StructType::get(
+      Ctx, {PtrTy, PtrTy, PtrTy, I8Ty, I8Ty, I8Ty, I8Ty, I32Ty},
+      /*isPacked=*/true);
+
+  llvm::Constant *NullPtr = llvm::ConstantPointerNull::get(
+      cast<llvm::PointerType>(PtrTy));
+  const llvm::DataLayout &DL = M.getDataLayout();
+
+  llvm::SmallVector<llvm::Constant *, 32> Records;
+  llvm::DenseSet<llvm::GlobalVariable *> SeenGVs;
+
+  auto PushRec = [&](llvm::Constant *FieldAddr, llvm::Constant *OwnerSym,
+                     llvm::Constant *TargetSym, uint8_t FID, uint8_t FormR,
+                     uint8_t OwnerKind, uint8_t TargetKind, uint32_t Count) {
+    llvm::Constant *Fields[] = {
+        FieldAddr,
+        OwnerSym,
+        TargetSym,
+        llvm::ConstantInt::get(I8Ty, FID & 7U),
+        llvm::ConstantInt::get(I8Ty, FormR ? 1U : 0U),
+        llvm::ConstantInt::get(I8Ty, OwnerKind),
+        llvm::ConstantInt::get(I8Ty, TargetKind),
+        llvm::ConstantInt::get(I32Ty, Count),
+    };
+    Records.push_back(llvm::ConstantStruct::get(RecTy, Fields));
+  };
+
+  for (auto [VD, GV] : Globals) {
+    if (!VD || !GV || !SeenGVs.insert(GV).second)
+      continue;
+    if (!GV->hasInitializer() || GV->hasAttribute("crypdom-raw"))
+      continue;
+    if (crypdom::isExternalRawGlobal(VD, CGM.getContext().getSourceManager()))
+      continue;
+    if (GV->getSection() == ".crypdom_meta" ||
+        GV->getSection() == ".crypdom_header")
+      continue;
+
+    QualType VarTy = applyCrypDomDeclAttrs(CGM.getContext(), VD->getType(), VD);
+    llvm::SmallVector<ProtectedSlot, 16> Slots;
+    collectProtectedSlots(CGM, VarTy, 0, Slots);
+    if (Slots.empty())
+      continue;
+
+    const bool IsTLS = GV->isThreadLocal();
+    const uint8_t OwnerKind = IsTLS ? 2 : 1; // 2=TLS, 1=OBJ
+    llvm::Constant *OwnerSym = IsTLS ? NullPtr : static_cast<llvm::Constant *>(GV);
+    llvm::Constant *Init = GV->getInitializer();
+
+    // Coalesce contiguous FormR==0 slots with identical FID into a single
+    // record with count > 1 to keep .crypdom_meta compact for large arrays.
+    for (size_t I = 0; I < Slots.size();) {
+      const ProtectedSlot &S = Slots[I];
+      llvm::Constant *FieldAddr =
+          S.ByteOffset
+              ? llvm::ConstantExpr::getGetElementPtr(
+                    I8Ty, GV, llvm::ConstantInt::get(I64Ty, S.ByteOffset))
+              : static_cast<llvm::Constant *>(GV);
+
+      if (S.FormR == 0) {
+        uint32_t RunCount = 1;
+        while (I + RunCount < Slots.size() &&
+               Slots[I + RunCount].FormR == 0 &&
+               Slots[I + RunCount].FID == S.FID &&
+               Slots[I + RunCount].ByteOffset ==
+                   S.ByteOffset + (uint64_t)RunCount * 8U) {
+          ++RunCount;
+        }
+        PushRec(FieldAddr, OwnerSym, NullPtr, static_cast<uint8_t>(S.FID), 0,
+                OwnerKind, /*TargetKind=NONE*/ 0, RunCount);
+        I += RunCount;
+        continue;
+      }
+
+      // FormR == 1: Pointer slot
+      llvm::Constant *FieldInit = extractConstAtOffset(DL, Init, S.ByteOffset);
+      llvm::Constant *TargetSym = NullPtr;
+      uint8_t TargetKind = 0; // NONE (NULL)
+
+      if (FieldInit && !FieldInit->isNullValue()) {
+        if (const llvm::GlobalValue *TargetGV =
+                getUnderlyingGlobalValue(FieldInit)) {
+          if (isa<llvm::Function>(TargetGV)) {
+            TargetSym = const_cast<llvm::GlobalValue *>(TargetGV);
+            TargetKind = 2; // FUNC (PC_OID)
+          } else if (const auto *TGV = dyn_cast<llvm::GlobalVariable>(TargetGV)) {
+            if (TGV->hasAttribute("crypdom-raw")) {
+              TargetSym = NullPtr;
+              TargetKind = 3; // RAW
+            } else {
+              TargetSym = const_cast<llvm::GlobalVariable *>(TGV);
+              TargetKind = 1; // OBJ
+            }
+          }
+        } else {
+          // Non-null integer constant cast to pointer (e.g. (void*)0x1234).
+          TargetSym = NullPtr;
+          TargetKind = 3; // RAW
+        }
+      }
+
+      // Coalesce contiguous NULL pointer slots (e.g. static int *tbl[1024] = {0})
+      if (TargetKind == 0) {
+        uint32_t RunCount = 1;
+        while (I + RunCount < Slots.size() &&
+               Slots[I + RunCount].FormR == 1 &&
+               Slots[I + RunCount].FID == S.FID &&
+               Slots[I + RunCount].ByteOffset ==
+                   S.ByteOffset + (uint64_t)RunCount * 8U) {
+          llvm::Constant *NextInit =
+              extractConstAtOffset(DL, Init, Slots[I + RunCount].ByteOffset);
+          if (NextInit && !NextInit->isNullValue())
+            break;
+          ++RunCount;
+        }
+        PushRec(FieldAddr, OwnerSym, NullPtr, static_cast<uint8_t>(S.FID), 1,
+                OwnerKind, /*TargetKind=NONE*/ 0, RunCount);
+        I += RunCount;
+        continue;
+      }
+
+      PushRec(FieldAddr, OwnerSym, TargetSym, static_cast<uint8_t>(S.FID), 1,
+              OwnerKind, TargetKind, 1);
+      ++I;
+    }
+  }
+
+  if (Records.empty())
+    return;
+
+  llvm::ArrayType *ArrTy = llvm::ArrayType::get(RecTy, Records.size());
+  llvm::Constant *InitArr = llvm::ConstantArray::get(ArrTy, Records);
+  auto *MetaGV = new llvm::GlobalVariable(
+      M, ArrTy, /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+      InitArr, "__crypdom_meta_cg");
+  MetaGV->setSection(".crypdom_meta");
+  MetaGV->setAlignment(llvm::Align(8));
+  CGM.addCompilerUsedGlobal(MetaGV);
+}
+
+} // namespace clang::CodeGen::crypdom_cg
