@@ -142,6 +142,37 @@ static bool isCallReturnDomPtr(const MachineInstr &CopyMI) {
   return false;
 }
 
+/// True if CopyMI is `COPY %v, $x10` immediately consuming the return value of
+/// an indirect CrypDom (non-SWITCHS) call whose return type is not statically
+/// attached to the MachineInstr.
+static bool isIndirectCrypDomCallReturn(const MachineInstr &CopyMI) {
+  if (CopyMI.getOpcode() != RISCV::COPY || CopyMI.getNumOperands() < 2 ||
+      !CopyMI.getOperand(1).isReg() || CopyMI.getOperand(1).getReg() != RISCV::X10)
+    return false;
+  const MachineBasicBlock *MBB = CopyMI.getParent();
+  const TargetRegisterInfo *TRI =
+      MBB->getParent()->getSubtarget().getRegisterInfo();
+  auto It = CopyMI.getIterator();
+  while (It != MBB->begin()) {
+    --It;
+    if (It->isCall()) {
+      unsigned Opc = It->getOpcode();
+      if (Opc == RISCV::PseudoCD_SWITCHS_DIR ||
+          Opc == RISCV::PseudoCD_SWITCHS_IND ||
+          Opc == RISCV::CD_SWITCHS)
+        return false;
+      for (const MachineOperand &MO : It->operands()) {
+        if (MO.isGlobal())
+          return false; // direct call handled by isCallReturnDomPtr
+      }
+      return true;
+    }
+    if (It->modifiesRegister(RISCV::X10, TRI))
+      return false;
+  }
+  return false;
+}
+
 /// Evaluate the CrypDomRegClass produced by a single MachineInstr given the
 /// current lattice map.
 static RegClass evalInstruction(
@@ -326,27 +357,145 @@ public:
       }
     }
 
-    // Backward demand inference for indirect CrypDom call returns (e.g.
-    // `int *p = fn_ptr();` where `COPY %v, a0` was unknown): if a VReg defined
-    // by `COPY %v, a0` after a non-raw call is used directly as the base of
-    // CD_LF/CD_SF or the pointer value of CD_SF_C, promote it to DomPtr and
-    // re-propagate once!
+    // Transitive backward demand inference for indirect CrypDom call returns
+    // (e.g. `xmlMalloc()` / `fn_ptr()` flowing through PHI / COPY / ADDI /
+    // Select into CD_LF/CD_SF, a memory base, a pointer-taking call argument,
+    // or a pointer-returning function RET).
+    DenseSet<Register> DemandDomPtr;
+    SmallVector<Register, 32> Worklist;
+    auto MarkDemand = [&](Register R) {
+      if (R.isVirtual() && DemandDomPtr.insert(R).second)
+        Worklist.push_back(R);
+    };
+
+    bool FnReturnsPtr = MF.getFunction().getReturnType()->isPointerTy();
+    for (const MachineBasicBlock &MBB : MF) {
+      for (const MachineInstr &MI : MBB) {
+        unsigned Opc = MI.getOpcode();
+        if (Opc == RISCV::CD_LF_C || Opc == RISCV::CD_LF_D) {
+          if (MI.getNumOperands() >= 2 && MI.getOperand(1).isReg())
+            MarkDemand(MI.getOperand(1).getReg());
+        } else if (Opc == RISCV::CD_SF_C) {
+          if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg())
+            MarkDemand(MI.getOperand(0).getReg());
+          if (MI.getNumOperands() >= 2 && MI.getOperand(1).isReg())
+            MarkDemand(MI.getOperand(1).getReg());
+        } else if (Opc == RISCV::CD_SF_D) {
+          if (MI.getNumOperands() >= 2 && MI.getOperand(1).isReg())
+            MarkDemand(MI.getOperand(1).getReg());
+        } else if (MI.mayLoadOrStore() && MI.getNumOperands() >= 2) {
+          // Base address operand of any load/store (op 1 on RISC-V).
+          if (MI.getOperand(1).isReg())
+            MarkDemand(MI.getOperand(1).getReg());
+        } else if (Opc == RISCV::COPY && MI.getNumOperands() >= 2 &&
+                   MI.getOperand(0).isReg() && MI.getOperand(1).isReg() &&
+                   MI.getOperand(0).getReg() == RISCV::X10 && FnReturnsPtr) {
+          // Check if this feeds a PseudoRET in the same block.
+          for (auto It = std::next(MI.getIterator()); It != MBB.end(); ++It) {
+            if (It->isReturn()) {
+              MarkDemand(MI.getOperand(1).getReg());
+              break;
+            }
+            if (It->isCall())
+              break;
+          }
+        }
+      }
+    }
+
+    // Also seed arguments copied into a0..a7/t3..t6 for direct CrypDom calls
+    // whose corresponding IR parameter is pointer-typed.
+    for (const MachineBasicBlock &MBB : MF) {
+      for (const MachineInstr &MI : MBB) {
+        if (!MI.isCall())
+          continue;
+        unsigned Opc = MI.getOpcode();
+        if (Opc == RISCV::PseudoCD_SWITCHS_DIR ||
+            Opc == RISCV::PseudoCD_SWITCHS_IND || Opc == RISCV::CD_SWITCHS)
+          continue;
+        const Function *Callee = nullptr;
+        for (const MachineOperand &MO : MI.operands()) {
+          if (MO.isGlobal()) {
+            Callee = dyn_cast<Function>(MO.getGlobal());
+            break;
+          }
+        }
+        if (!Callee)
+          continue;
+        bool CalleeFast = (Callee->getCallingConv() == CallingConv::Fast);
+        unsigned MaxG = CalleeFast ? 12 : 8;
+        SmallVector<bool, 12> PtrArgs(12, false);
+        unsigned GIdx = 0;
+        for (const Argument &Arg : Callee->args()) {
+          Type *Ty = Arg.getType();
+          if (Ty->isFloatingPointTy())
+            continue;
+          if (GIdx >= MaxG)
+            break;
+          if (Ty->isPointerTy()) {
+            if (!Arg.hasAttribute("crypdom-raw-param"))
+              PtrArgs[GIdx] = true;
+            ++GIdx;
+          } else if (Ty->isIntegerTy()) {
+            GIdx += (Ty->getIntegerBitWidth() > 64) ? 2 : 1;
+          } else {
+            uint64_t Sz = Callee->getDataLayout().getTypeAllocSize(Ty);
+            GIdx += (Sz > 8) ? 2 : 1;
+          }
+        }
+        for (auto It = MI.getIterator(); It != MBB.begin();) {
+          --It;
+          if (It->isCall())
+            break;
+          if (It->getOpcode() == RISCV::COPY && It->getNumOperands() >= 2 &&
+              It->getOperand(0).isReg() && It->getOperand(1).isReg()) {
+            unsigned AIdx = 0;
+            if (isPhysArgReg(It->getOperand(0).getReg(), AIdx) &&
+                AIdx < MaxG && PtrArgs[AIdx]) {
+              MarkDemand(It->getOperand(1).getReg());
+            }
+          }
+        }
+      }
+    }
+
+    // Propagate pointer demand backward through pointer-preserving SSA ops.
+    while (!Worklist.empty()) {
+      Register R = Worklist.pop_back_val();
+      MachineInstr *Def = MRI.getUniqueVRegDef(R);
+      if (!Def)
+        continue;
+      unsigned DOpc = Def->getOpcode();
+      if (DOpc == RISCV::COPY) {
+        if (Def->getNumOperands() >= 2 && Def->getOperand(1).isReg())
+          MarkDemand(Def->getOperand(1).getReg());
+      } else if (DOpc == RISCV::PHI) {
+        for (unsigned I = 1, E = Def->getNumOperands(); I < E; I += 2) {
+          if (Def->getOperand(I).isReg())
+            MarkDemand(Def->getOperand(I).getReg());
+        }
+      } else if (DOpc == RISCV::ADDI || DOpc == RISCV::ANDI) {
+        if (Def->getNumOperands() >= 2 && Def->getOperand(1).isReg())
+          MarkDemand(Def->getOperand(1).getReg());
+      } else if (DOpc == RISCV::Select_GPR_Using_CC_GPR) {
+        unsigned N = Def->getNumOperands();
+        if (N >= 5) {
+          if (Def->getOperand(N - 2).isReg())
+            MarkDemand(Def->getOperand(N - 2).getReg());
+          if (Def->getOperand(N - 1).isReg())
+            MarkDemand(Def->getOperand(N - 1).getReg());
+        }
+      }
+    }
+
     bool Promoted = false;
     for (MachineInstr *MI : DefInsts) {
       Register VReg = MI->getOperand(0).getReg();
       if (Map.lookup(VReg) == RegClass::DomPtr)
         continue;
-      if (MI->getOpcode() == RISCV::COPY && MI->getOperand(1).isReg() &&
-          MI->getOperand(1).getReg() == RISCV::X10) {
-        for (const MachineInstr &UseMI : MRI.use_instructions(VReg)) {
-          unsigned UOpc = UseMI.getOpcode();
-          if (UOpc == RISCV::CD_LF_C || UOpc == RISCV::CD_LF_D ||
-              UOpc == RISCV::CD_SF_C || UOpc == RISCV::CD_SF_D) {
-            Map[VReg] = RegClass::DomPtr;
-            Promoted = true;
-            break;
-          }
-        }
+      if (DemandDomPtr.contains(VReg) && isIndirectCrypDomCallReturn(*MI)) {
+        Map[VReg] = RegClass::DomPtr;
+        Promoted = true;
       }
     }
     if (Promoted) {
