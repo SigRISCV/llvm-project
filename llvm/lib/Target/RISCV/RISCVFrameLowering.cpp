@@ -1075,31 +1075,61 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
 
   if (RVFI->hasCrypDomCalleeSave()) {
     const RISCVInstrInfo *TII = STI.getInstrInfo();
+    auto emitCrypDomStoreCS = [&](Register ValReg, int64_t Off, bool IsKill) {
+      if (Off >= -2048 && Off <= 2040 && (Off & 7) == 0) {
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_SF_C))
+            .addReg(ValReg, getKillRegState(IsKill))
+            .addReg(SPReg)
+            .addImm(Off)
+            .addImm(4) // FID_CS
+            .setMIFlag(MachineInstr::FrameSetup);
+      } else {
+        RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
+                      StackOffset::getFixed(Off), MachineInstr::FrameSetup,
+                      Align(8));
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_SF_C))
+            .addReg(ValReg, getKillRegState(IsKill))
+            .addReg(RISCV::X6, RegState::Kill)
+            .addImm(0)
+            .addImm(4) // FID_CS
+            .setMIFlag(MachineInstr::FrameSetup);
+      }
+    };
     if (RVFI->hasCrypDomFrameOid()) {
       // Mint fresh per-frame OID for this stack frame.
       BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_SETOID), SPReg)
           .addReg(SPReg)
           .setMIFlag(MachineInstr::FrameSetup);
+      if (RVFI->hasCrypDomOldSPSlot()) {
+        int64_t OldSPOff =
+            static_cast<int64_t>(RealStackSize) + RVFI->getCrypDomOldSPOffset();
+        emitCrypDomStoreCS(RISCV::X7, OldSPOff, /*IsKill=*/true);
+      }
     }
     int64_t CSOff = static_cast<int64_t>(RealStackSize) + RVFI->getCrypDomCSOffset();
     unsigned Seq = RVFI->getCrypDomSeq();
-    if (isInt<12>(CSOff) && (CSOff & 7) == 0 && CSOff <= 2040) {
-      BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
-          .addImm(Seq)
-          .addReg(SPReg)
-          .addImm(CSOff)
-          .setMIFlag(MachineInstr::FrameSetup);
-    } else {
-      RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
-                    StackOffset::getFixed(CSOff), MachineInstr::FrameSetup,
-                    Align(8));
-      BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
-          .addImm(Seq)
-          .addReg(RISCV::X6, RegState::Kill)
-          .addImm(0)
-          .setMIFlag(MachineInstr::FrameSetup);
+    if (Seq == 0x10) {
+      // ra-only frame: single sf.c ra (no vmap slot or store needed!).
+      emitCrypDomStoreCS(RISCV::X1, CSOff, /*IsKill=*/false);
+    } else if (Seq != 0) {
+      if (isInt<12>(CSOff) && (CSOff & 7) == 0 && CSOff <= 2040) {
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
+            .addImm(Seq)
+            .addReg(SPReg)
+            .addImm(CSOff)
+            .setMIFlag(MachineInstr::FrameSetup);
+      } else {
+        RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
+                      StackOffset::getFixed(CSOff), MachineInstr::FrameSetup,
+                      Align(8));
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
+            .addImm(Seq)
+            .addReg(RISCV::X6, RegState::Kill)
+            .addImm(0)
+            .setMIFlag(MachineInstr::FrameSetup);
+      }
     }
-    if (RVFI->hasCrypDomFrameOid() && !hasFP(MF)) {
+    if (RVFI->hasCrypDomFrameOid() && !RVFI->hasCrypDomOldSPSlot() && !hasFP(MF)) {
       // Preserve caller's (sp, V, OID) in s0 (X8).
       BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X8)
           .addReg(RISCV::X7, RegState::Kill)
@@ -1146,7 +1176,8 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
 
     if (NeedsDwarfCFI)
       CFIBuilder.buildDefCFA(FPReg, RVFI->getVarArgsSaveSize());
-    if (RVFI->hasCrypDomCalleeSave() && RVFI->hasCrypDomFrameOid()) {
+    if (RVFI->hasCrypDomCalleeSave() && RVFI->hasCrypDomFrameOid() &&
+        !RVFI->hasCrypDomOldSPSlot()) {
       // When hasFP, s0 holds fp (and s1 holds bp if hasBP); preserve
       // caller's (sp, V, OID) in s2 (hasBP) or s1 (!hasBP).
       const RISCVInstrInfo *TII = STI.getInstrInfo();
@@ -1434,32 +1465,61 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
 
   if (RVFI->hasCrypDomCalleeSave()) {
     const RISCVInstrInfo *TII = STI.getInstrInfo();
+    auto emitCrypDomLoadCS = [&](Register DstReg, int64_t Off) {
+      if (Off >= -2048 && Off <= 2040 && (Off & 7) == 0) {
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_LF_C), DstReg)
+            .addReg(SPReg)
+            .addImm(Off)
+            .addImm(4) // FID_CS
+            .setMIFlag(MachineInstr::FrameDestroy);
+      } else {
+        RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
+                      StackOffset::getFixed(Off), MachineInstr::FrameDestroy,
+                      Align(8));
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_LF_C), DstReg)
+            .addReg(RISCV::X6, RegState::Kill)
+            .addImm(0)
+            .addImm(4) // FID_CS
+            .setMIFlag(MachineInstr::FrameDestroy);
+      }
+    };
     if (RVFI->hasCrypDomFrameOid()) {
-      Register SavedSPReg =
-          hasBP(MF) ? RISCV::X18 : (hasFP(MF) ? RISCV::X9 : RISCV::X8);
-      // Stash caller's (sp, V, OID) in t3 (X28) before CALLEERESTORE overwrites SavedSPReg.
-      BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X7)
-          .addReg(SavedSPReg)
-          .addImm(0)
-          .setMIFlag(MachineInstr::FrameDestroy);
+      if (RVFI->hasCrypDomOldSPSlot()) {
+        int64_t OldSPOff =
+            static_cast<int64_t>(RealStackSize) + RVFI->getCrypDomOldSPOffset();
+        emitCrypDomLoadCS(RISCV::X7, OldSPOff);
+      } else {
+        Register SavedSPReg =
+            hasBP(MF) ? RISCV::X18 : (hasFP(MF) ? RISCV::X9 : RISCV::X8);
+        // Stash caller's (sp, V, OID) in t2 (X7) before CALLEERESTORE overwrites SavedSPReg.
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X7)
+            .addReg(SavedSPReg)
+            .addImm(0)
+            .setMIFlag(MachineInstr::FrameDestroy);
+      }
     }
     int64_t CSOff = static_cast<int64_t>(RealStackSize) + RVFI->getCrypDomCSOffset();
     unsigned Seq = RVFI->getCrypDomSeq();
-    if (isInt<12>(CSOff) && (CSOff & 7) == 0 && CSOff <= 2040) {
-      BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
-          .addImm(Seq)
-          .addReg(SPReg)
-          .addImm(CSOff)
-          .setMIFlag(MachineInstr::FrameDestroy);
-    } else {
-      RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
-                    StackOffset::getFixed(CSOff), MachineInstr::FrameDestroy,
-                    Align(8));
-      BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
-          .addImm(Seq)
-          .addReg(RISCV::X6, RegState::Kill)
-          .addImm(0)
-          .setMIFlag(MachineInstr::FrameDestroy);
+    if (Seq == 0x10) {
+      // ra-only frame: single lf.c ra (no vmap load or decrypt!).
+      emitCrypDomLoadCS(RISCV::X1, CSOff);
+    } else if (Seq != 0) {
+      if (isInt<12>(CSOff) && (CSOff & 7) == 0 && CSOff <= 2040) {
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
+            .addImm(Seq)
+            .addReg(SPReg)
+            .addImm(CSOff)
+            .setMIFlag(MachineInstr::FrameDestroy);
+      } else {
+        RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
+                      StackOffset::getFixed(CSOff), MachineInstr::FrameDestroy,
+                      Align(8));
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
+            .addImm(Seq)
+            .addReg(RISCV::X6, RegState::Kill)
+            .addImm(0)
+            .setMIFlag(MachineInstr::FrameDestroy);
+      }
     }
     if (RVFI->hasCrypDomFrameOid()) {
       // Atomically restore caller's sp AND caller's ShadowReg (V, OID)!
@@ -1723,21 +1783,28 @@ void RISCVFrameLowering::determineCalleeSaves(MachineFunction &MF,
   if (RISCVMachineFunctionInfo::isCrypDomFunction(MF)) {
     bool NeedFrameOid = RISCVMachineFunctionInfo::needsCrypDomFrameOid(MF) ||
                         hasFP(MF) || hasBP(MF);
+    bool NeedSavedSPReg = RISCVMachineFunctionInfo::needsCrypDomSavedSPReg(
+        MF, hasFP(MF), hasBP(MF));
+    bool UseOldSPSlot = NeedFrameOid && !NeedSavedSPReg;
     static const MCPhysReg SRegs[12] = {
         RISCV::X8,  RISCV::X9,  RISCV::X18, RISCV::X19,
         RISCV::X20, RISCV::X21, RISCV::X22, RISCV::X23,
         RISCV::X24, RISCV::X25, RISCV::X26, RISCV::X27};
     bool HasRA = SavedRegs.test(RISCV::X1);
     int MaxSIdx = -1;
-    if (NeedFrameOid) {
+    if (NeedSavedSPReg) {
       Register SavedSPReg =
           hasBP(MF) ? RISCV::X18 : (hasFP(MF) ? RISCV::X9 : RISCV::X8);
       SavedRegs.set(SavedSPReg);
-      if (hasFP(MF))
-        SavedRegs.set(RISCV::X8);
-      if (hasBP(MF))
-        SavedRegs.set(RISCV::X9);
       MaxSIdx = hasBP(MF) ? 2 : (hasFP(MF) ? 1 : 0);
+    }
+    if (hasFP(MF)) {
+      SavedRegs.set(RISCV::X8);
+      MaxSIdx = std::max(MaxSIdx, 0);
+    }
+    if (hasBP(MF)) {
+      SavedRegs.set(RISCV::X9);
+      MaxSIdx = std::max(MaxSIdx, 1);
     }
     for (int I = 0; I < 12; ++I) {
       if (SavedRegs.test(SRegs[I]))
@@ -1747,7 +1814,13 @@ void RISCVFrameLowering::determineCalleeSaves(MachineFunction &MF,
       for (int I = 0; I <= MaxSIdx; ++I)
         SavedRegs.set(SRegs[I]);
       RVFI->setCrypDomCalleeSave(HasRA, static_cast<uint8_t>(MaxSIdx + 1),
-                                 NeedFrameOid);
+                                 NeedFrameOid, UseOldSPSlot);
+      if (UseOldSPSlot) {
+        // VarArgs functions always use SavedSPReg (UseOldSPSlot == false), so
+        // VarArgsSaveSize == 0 here and OldSPOff is always -8 even when CSI is empty!
+        RVFI->setCrypDomOldSPOffset(-8);
+        MF.getFrameInfo().CreateFixedSpillStackObject(8, -8);
+      }
     }
   }
 
@@ -2169,28 +2242,44 @@ bool RISCVFrameLowering::assignCalleeSavedSpillSlots(
     const unsigned SCount = RVFI->getCrypDomSCount();
     const unsigned N = (HasRA ? 1U : 0U) + SCount;
     int64_t TopOff = -static_cast<int64_t>(RVFI->getVarArgsSaveSize());
-    int64_t VMapOff = TopOff - 8 * static_cast<int64_t>(N + 1);
-    RVFI->setCrypDomCSOffset(VMapOff);
-    // Covering fixed object for vmap + [ra,] s0..s{SCount-1}
-    MFI.CreateFixedSpillStackObject(8 * (N + 1), VMapOff);
-    auto GetCrypDomK = [&](MCRegister R) -> int {
-      if (R == RISCV::X1)
-        return HasRA ? 0 : -1;
-      int SIdx = -1;
-      if (R == RISCV::X8) SIdx = 0;
-      else if (R == RISCV::X9) SIdx = 1;
-      else if (R >= RISCV::X18 && R <= RISCV::X27) SIdx = 2 + (R - RISCV::X18);
-      if (SIdx >= 0 && static_cast<unsigned>(SIdx) < SCount)
-        return (HasRA ? 1 : 0) + SIdx;
-      return -1;
-    };
-    for (auto &CS : CSI) {
-      int K = GetCrypDomK(CS.getReg());
-      if (K >= 0) {
-        int64_t Off = VMapOff + 8 * static_cast<int64_t>(K + 1);
-        int FI = MFI.CreateFixedSpillStackObject(8, Off);
-        assert(FI < 0);
-        CS.setFrameIdx(FI);
+    if (RVFI->hasCrypDomOldSPSlot()) {
+      // Fixed slot at -8 was already created in determineCalleeSaves().
+      TopOff = RVFI->getCrypDomOldSPOffset();
+    }
+    if (HasRA && SCount == 0) {
+      // ra-only fast path: 8-byte slot for ra, no vmap slot!
+      int64_t RAOff = TopOff - 8;
+      RVFI->setCrypDomCSOffset(RAOff);
+      int FI = MFI.CreateFixedSpillStackObject(8, RAOff);
+      assert(FI < 0);
+      for (auto &CS : CSI) {
+        if (CS.getReg() == RISCV::X1)
+          CS.setFrameIdx(FI);
+      }
+    } else if (N > 0) {
+      int64_t VMapOff = TopOff - 8 * static_cast<int64_t>(N + 1);
+      RVFI->setCrypDomCSOffset(VMapOff);
+      // Covering fixed object for vmap + [ra,] s0..s{SCount-1}
+      MFI.CreateFixedSpillStackObject(8 * (N + 1), VMapOff);
+      auto GetCrypDomK = [&](MCRegister R) -> int {
+        if (R == RISCV::X1)
+          return HasRA ? 0 : -1;
+        int SIdx = -1;
+        if (R == RISCV::X8) SIdx = 0;
+        else if (R == RISCV::X9) SIdx = 1;
+        else if (R >= RISCV::X18 && R <= RISCV::X27) SIdx = 2 + (R - RISCV::X18);
+        if (SIdx >= 0 && static_cast<unsigned>(SIdx) < SCount)
+          return (HasRA ? 1 : 0) + SIdx;
+        return -1;
+      };
+      for (auto &CS : CSI) {
+        int K = GetCrypDomK(CS.getReg());
+        if (K >= 0) {
+          int64_t Off = VMapOff + 8 * static_cast<int64_t>(K + 1);
+          int FI = MFI.CreateFixedSpillStackObject(8, Off);
+          assert(FI < 0);
+          CS.setFrameIdx(FI);
+        }
       }
     }
   }

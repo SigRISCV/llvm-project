@@ -23661,6 +23661,11 @@ bool RISCVTargetLowering::isEligibleForTailCallOptimization(
   // should be expanded as new function attributes are introduced.
   if (Caller.hasFnAttribute("interrupt"))
     return false;
+  // CrypDom raw-entry functions (main, ctors, signal/atexit handlers) receive
+  // a raw sp with V==0 from CRT/kernel and must not tail-call CrypDom callees.
+  if (RISCVMachineFunctionInfo::isCrypDomFunction(MF) &&
+      RISCVMachineFunctionInfo::isCrypDomRawEntry(MF))
+    return false;
 
   // Do not tail call opt if the stack is used to pass parameters.
   if (CCInfo.getStackSize() != 0)

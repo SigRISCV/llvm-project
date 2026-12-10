@@ -2153,11 +2153,99 @@ static bool sinkCrypDomConstantGEPs(Function &F) {
 }
 
 namespace {
+static bool sinkCrypDomEntrySetOids(Function &F) {
+  if (F.isDeclaration() || F.size() <= 1)
+    return false;
+  Module &M = *F.getParent();
+  if (!isCrypDomEnabled(M) || isRawFunction(F))
+    return false;
+
+  BasicBlock &EntryBB = F.getEntryBlock();
+  SmallVector<CallInst *, 8> EntrySetOids;
+  for (Instruction &I : EntryBB) {
+    if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+      if (II->getIntrinsicID() == Intrinsic::riscv_crypdom_setoid &&
+          isa<AllocaInst>(II->getArgOperand(0))) {
+        EntrySetOids.push_back(II);
+      }
+    }
+  }
+  if (EntrySetOids.empty())
+    return false;
+
+  DominatorTree DT(F);
+  LoopInfo LI(DT);
+  bool Changed = false;
+
+  for (CallInst *CI : EntrySetOids) {
+    if (CI->use_empty()) {
+      CI->eraseFromParent();
+      Changed = true;
+      continue;
+    }
+    BasicBlock *NCD = nullptr;
+    for (Use &U : CI->uses()) {
+      auto *UI = dyn_cast<Instruction>(U.getUser());
+      if (!UI) {
+        NCD = &EntryBB;
+        break;
+      }
+      BasicBlock *UseBB = UI->getParent();
+      if (auto *PN = dyn_cast<PHINode>(UI))
+        UseBB = PN->getIncomingBlock(U);
+      if (!NCD)
+        NCD = UseBB;
+      else
+        NCD = DT.findNearestCommonDominator(NCD, UseBB);
+      if (!NCD || NCD == &EntryBB) {
+        NCD = &EntryBB;
+        break;
+      }
+    }
+    while (NCD && NCD != &EntryBB && LI.getLoopDepth(NCD) > 0) {
+      Loop *L = LI.getLoopFor(NCD);
+      BasicBlock *PH = L ? L->getLoopPreheader() : nullptr;
+      if (PH && DT.dominates(PH, NCD))
+        NCD = PH;
+      else if (auto *Node = DT.getNode(NCD); Node && Node->getIDom())
+        NCD = Node->getIDom()->getBlock();
+      else
+        NCD = &EntryBB;
+    }
+    if (!NCD || NCD == &EntryBB)
+      continue;
+
+    Instruction *InsPt = NCD->getTerminator();
+    for (Instruction &Scan : *NCD) {
+      if (isa<PHINode>(&Scan))
+        continue;
+      bool UsesCI = false;
+      for (const Use &Op : Scan.operands()) {
+        if (Op.get() == CI) {
+          UsesCI = true;
+          break;
+        }
+      }
+      if (UsesCI) {
+        InsPt = &Scan;
+        break;
+      }
+    }
+    CI->moveBefore(InsPt->getIterator());
+    Changed = true;
+  }
+  return Changed;
+}
+
 class RISCVCrypDomSinkGEPLegacyPass : public FunctionPass {
 public:
   static char ID;
   RISCVCrypDomSinkGEPLegacyPass() : FunctionPass(ID) {}
-  bool runOnFunction(Function &F) override { return sinkCrypDomConstantGEPs(F); }
+  bool runOnFunction(Function &F) override {
+    bool Changed = sinkCrypDomEntrySetOids(F);
+    Changed |= sinkCrypDomConstantGEPs(F);
+    return Changed;
+  }
   StringRef getPassName() const override {
     return "RISCV CrypDom Constant-GEP Sink";
   }

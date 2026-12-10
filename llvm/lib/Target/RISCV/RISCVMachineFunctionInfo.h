@@ -105,9 +105,11 @@ private:
   DenseMap<int, CrypDomRegClass> CrypDomSpillSlotClass;
   bool CrypDomUseCS = false;
   bool CrypDomNeedFrameOid = false;
+  bool CrypDomUseOldSPSlot = false;
   bool CrypDomHasRA = false;
   uint8_t CrypDomSCount = 0;
   int64_t CrypDomCSOffset = 0;
+  int64_t CrypDomOldSPOffset = 0;
 
 public:
   RISCVMachineFunctionInfo(const Function &F, const RISCVSubtarget *STI);
@@ -319,21 +321,53 @@ public:
     return false;
   }
 
+  static bool hasCrypDomIncomingStackArgs(const MachineFunction &MF) {
+    if (MF.getFunction().isVarArg())
+      return true;
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    for (int FI = MFI.getObjectIndexBegin(); FI < 0; ++FI) {
+      if (MFI.getObjectOffset(FI) >= 0)
+        return true;
+    }
+    return false;
+  }
+
+  static bool isCrypDomRawEntry(const MachineFunction &MF) {
+    const Function &F = MF.getFunction();
+    return F.getName() == "main" || F.hasFnAttribute("crypdom-raw-entry") ||
+           F.hasSection();
+  }
+
+  static bool needsCrypDomSavedSPReg(const MachineFunction &MF, bool HasFP,
+                                     bool HasBP) {
+    if (!isCrypDomFunction(MF))
+      return false;
+    // Keep caller (sp, V, OID) in SavedSPReg (s0/s1/s2) so epilogue restores sp
+    // via a 1-cycle register move instead of putting an encrypted lf.c load on
+    // the sp critical path across call/return chains.
+    return needsCrypDomFrameOid(MF) || HasFP || HasBP;
+  }
+
   bool hasCrypDomCalleeSave() const { return CrypDomUseCS; }
   bool hasCrypDomFrameOid() const { return CrypDomNeedFrameOid; }
+  bool hasCrypDomOldSPSlot() const { return CrypDomUseOldSPSlot; }
   bool getCrypDomHasRA() const { return CrypDomHasRA; }
   uint8_t getCrypDomSCount() const { return CrypDomSCount; }
   uint8_t getCrypDomSeq() const {
     return static_cast<uint8_t>((CrypDomHasRA ? 16U : 0U) | (CrypDomSCount & 0xFU));
   }
   int64_t getCrypDomCSOffset() const { return CrypDomCSOffset; }
-  void setCrypDomCalleeSave(bool HasRA, uint8_t SCount, bool NeedFrameOid) {
+  int64_t getCrypDomOldSPOffset() const { return CrypDomOldSPOffset; }
+  void setCrypDomCalleeSave(bool HasRA, uint8_t SCount, bool NeedFrameOid,
+                            bool UseOldSPSlot) {
     CrypDomUseCS = true;
     CrypDomHasRA = HasRA;
     CrypDomSCount = SCount;
     CrypDomNeedFrameOid = NeedFrameOid;
+    CrypDomUseOldSPSlot = UseOldSPSlot;
   }
   void setCrypDomCSOffset(int64_t Off) { CrypDomCSOffset = Off; }
+  void setCrypDomOldSPOffset(int64_t Off) { CrypDomOldSPOffset = Off; }
 };
 
 } // end namespace llvm
