@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "CGCrypDom.h"
 #include "CGDebugInfo.h"
 #include "CGOpenMPRuntime.h"
 #include "CodeGenFunction.h"
@@ -1558,7 +1559,8 @@ CodeGenFunction::EmitCXXForRangeStmt(const CXXForRangeStmt &S,
 
 void CodeGenFunction::EmitReturnOfRValue(RValue RV, QualType Ty) {
   if (RV.isScalar()) {
-    Builder.CreateStore(RV.getScalarVal(), ReturnValue);
+    auto *SI = Builder.CreateStore(RV.getScalarVal(), ReturnValue);
+    crypdom_cg::decorateCrypDomStore(*this, SI, Ty);
   } else if (RV.isAggregate()) {
     LValue Dest = MakeAddrLValue(ReturnValue, Ty);
     LValue Src = MakeAddrLValue(RV.getAggregateAddress(), Ty);
@@ -1688,6 +1690,7 @@ void CodeGenFunction::EmitReturnStmt(const ReturnStmt &S) {
     // rather than the value.
     RValue Result = EmitReferenceBindingToExpr(RV);
     auto *I = Builder.CreateStore(Result.getScalarVal(), ReturnValue);
+    crypdom_cg::decorateCrypDomStore(*this, I, FnRetTy);
     addInstToCurrentSourceAtom(I, I->getValueOperand());
   } else {
     switch (getEvaluationKind(RV->getType())) {
@@ -1698,6 +1701,7 @@ void CodeGenFunction::EmitReturnStmt(const ReturnStmt &S) {
                           /*isInit*/ true);
       } else {
         auto *I = Builder.CreateStore(Ret, ReturnValue);
+        crypdom_cg::decorateCrypDomStore(*this, I, FnRetTy);
         addInstToCurrentSourceAtom(I, I->getValueOperand());
       }
       break;

@@ -16,6 +16,7 @@
 #include "ABIInfoImpl.h"
 #include "CGBlocks.h"
 #include "CGCXXABI.h"
+#include "CGCrypDom.h"
 #include "CGCleanup.h"
 #include "CGDebugInfo.h"
 #include "CGRecordLayout.h"
@@ -4084,7 +4085,9 @@ void CodeGenFunction::EmitFunctionEpilog(
 
       // Otherwise, we have to do a simple load.
       } else {
-        RV = Builder.CreateLoad(ReturnValue);
+        auto *LI = Builder.CreateLoad(ReturnValue);
+        crypdom_cg::decorateCrypDomLoad(*this, LI, RetTy);
+        RV = LI;
       }
     } else {
       // If the value is offset in memory, apply the offset now.
