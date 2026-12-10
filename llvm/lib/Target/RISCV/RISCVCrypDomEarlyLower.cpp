@@ -92,13 +92,18 @@ bool shouldIndirectGlobal(const GlobalVariable *GV) {
 bool isLibCrypDomName(StringRef Name) {
   return Name == "qsort" || Name == "bsearch" || Name == "getopt" ||
          Name == "getopt_long" || Name == "pthread_create" ||
-         Name == "pthread_join" || Name == "__crypdom_wrap_argv" ||
+         Name == "pthread_join" || Name == "pthread_once" ||
+         Name == "pthread_key_create" || Name == "pthread_key_delete" ||
+         Name == "pthread_getspecific" || Name == "pthread_setspecific" ||
+         Name == "atexit" || Name == "exit" ||
+         Name == "__crypdom_posix_memalign" || Name == "__crypdom_wrap_argv" ||
          Name == "__crypdom_wrap_envp" || Name == "__crypdom_vfprintf" ||
          Name == "__crypdom_vprintf" || Name == "__crypdom_vsprintf" ||
          Name == "__crypdom_vsnprintf" || Name == "__crypdom_strtol" ||
          Name == "__crypdom_strtoul" || Name == "__crypdom_strtoll" ||
          Name == "__crypdom_strtoull" || Name == "__crypdom_strtod" ||
-         Name == "__crypdom_strtof" || Name == "__crypdom_setjmp" ||
+         Name == "__crypdom_strtof" || Name == "__crypdom_strtoimax" ||
+         Name == "__crypdom_strtoumax" || Name == "__crypdom_setjmp" ||
          Name == "__crypdom_longjmp" || Name == "__crypdom__setjmp" ||
          Name == "__crypdom__longjmp" || Name == "__crypdom_sigsetjmp" ||
          Name == "__crypdom_siglongjmp";
@@ -883,7 +888,8 @@ static bool runCrypDomLateLower(Module &M) {
   // (when endptr != NULL) to libcrypdom __crypdom_strto* wrappers so *endptr
   // is stored via sf.c with nptr's OID instead of raw libc plaintext.
   for (const char *SName :
-       {"strtol", "strtoul", "strtoll", "strtoull", "strtod", "strtof"}) {
+       {"strtol", "strtoul", "strtoll", "strtoull", "strtod", "strtof",
+        "strtoimax", "strtoumax"}) {
     if (Function *OrigFn = M.getFunction(SName); OrigFn && OrigFn->isDeclaration()) {
       std::string WrapName = std::string("__crypdom_") + SName;
       SmallVector<CallBase *, 8> ToRedir;
@@ -911,6 +917,31 @@ static bool runCrypDomLateLower(Module &M) {
           CB->setCalledFunction(WrapCallee);
           CB->removeFnAttr("crypdom-raw-call");
         }
+      }
+    }
+  }
+
+  // Also redirect CrypDom calls to posix_memalign -> __crypdom_posix_memalign
+  if (Function *OrigPM = M.getFunction("posix_memalign");
+      OrigPM && OrigPM->isDeclaration()) {
+    SmallVector<CallBase *, 8> ToRedir;
+    for (User *U : OrigPM->users()) {
+      if (auto *CB = dyn_cast<CallBase>(U)) {
+        if (CB->getCalledFunction() != OrigPM)
+          continue;
+        Function *Caller = CB->getFunction();
+        if (isRawFunction(*Caller) ||
+            Caller->getName() == "__crypdom_posix_memalign")
+          continue;
+        ToRedir.push_back(CB);
+      }
+    }
+    if (!ToRedir.empty()) {
+      FunctionCallee WrapCallee = M.getOrInsertFunction(
+          "__crypdom_posix_memalign", OrigPM->getFunctionType());
+      for (CallBase *CB : ToRedir) {
+        CB->setCalledFunction(WrapCallee);
+        CB->removeFnAttr("crypdom-raw-call");
       }
     }
   }
@@ -1816,7 +1847,7 @@ static bool runCrypDomLateLower(Module &M) {
           }
           if (const auto *BO = dyn_cast<BinaryOperator>(Usr)) {
             unsigned Opc = BO->getOpcode();
-            if (Opc == Instruction::And || Opc == Instruction::Or ||
+            if (Opc == Instruction::Or ||
                 Opc == Instruction::Xor || Opc == Instruction::Shl ||
                 Opc == Instruction::LShr || Opc == Instruction::AShr ||
                 Opc == Instruction::Mul || Opc == Instruction::UDiv ||
@@ -1856,6 +1887,61 @@ static bool runCrypDomLateLower(Module &M) {
         for (Use *U : Entry.second)
           U->set(SanI);
       }
+    }
+
+    // ------------------------------------------------------------------
+    // Step 5.6: Compile-time Unmapped Sentinel Pointer Constants
+    // Standard C/POSIX code passes/stores small unmapped sentinel pointers
+    // like (void*)-1 (MAP_FAILED, ngx_sprintf unlimited bound), (void*)1
+    // (SIG_IGN), or (sqlite3_mutex*)8. Because these are compile-time
+    // integer literals in the unmapped guard/non-canonical range [-4096,4095],
+    // tagging them with setoid lets sf.c/lf.c store/spill/reload them safely
+    // without relaxing sf.c hardware checks or allowing dereference.
+    // ------------------------------------------------------------------
+    auto isSentinelIntToPtrConst = [](Value *V) -> bool {
+      auto *CE = dyn_cast<ConstantExpr>(V);
+      if (!CE || CE->getOpcode() != Instruction::IntToPtr)
+        return false;
+      auto *CI = dyn_cast<ConstantInt>(CE->getOperand(0));
+      if (!CI)
+        return false;
+      int64_t Val = CI->getSExtValue();
+      return Val != 0 && Val >= -4096 && Val <= 4095;
+    };
+    SmallVector<std::pair<Instruction *, unsigned>, 8> SentinelUses;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        if (isa<DbgInfoIntrinsic>(&I) || isa<ICmpInst>(&I) ||
+            isa<PtrToIntInst>(&I) || isa<GetElementPtrInst>(&I))
+          continue;
+        if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+          auto IID = II->getIntrinsicID();
+          if (IID == Intrinsic::riscv_crypdom_setoid ||
+              IID == Intrinsic::riscv_crypdom_rstoid)
+            continue;
+        }
+        for (unsigned OpIdx = 0, E = I.getNumOperands(); OpIdx < E; ++OpIdx) {
+          if (isSentinelIntToPtrConst(I.getOperand(OpIdx))) {
+            // Skip callee operand of CallBase and pointer operand of non-crypdom store
+            if (auto *CB = dyn_cast<CallBase>(&I)) {
+              if (&I.getOperandUse(OpIdx) == &CB->getCalledOperandUse())
+                continue;
+            }
+            SentinelUses.emplace_back(&I, OpIdx);
+          }
+        }
+      }
+    }
+    for (auto [I, OpIdx] : SentinelUses) {
+      Value *Op = I->getOperand(OpIdx);
+      if (!isSentinelIntToPtrConst(Op))
+        continue;
+      Instruction *InsertPt = I;
+      if (auto *PN = dyn_cast<PHINode>(I))
+        InsertPt = PN->getIncomingBlock(OpIdx)->getTerminator();
+      IRBuilder<> B(InsertPt);
+      Value *Tagged = B.CreateCall(SetOidFn, {Op}, "cd.sentinel");
+      I->setOperand(OpIdx, Tagged);
     }
 
   }

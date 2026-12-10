@@ -193,26 +193,18 @@ let Predicates = [HasVendorXCrypDom, IsRV64] in
 def : Pat<(riscv_cd_switchs_call texternalsym:$func),
           (PseudoCD_SWITCHS_DIR texternalsym:$func)>;
 
-let Predicates = [HasVendorXCrypDom, IsRV64] in {
-  // Base+offset folding patterns (8-byte aligned signed 9-bit scaled offset)
-  def : Pat<(int_riscv_crypdom_lf_d (add GPR:$rs1, simm12_lsb000:$imm), cd_uimm3_timm:$fid),
-            (CD_LF_D GPR:$rs1, simm12_lsb000:$imm, cd_uimm3_timm:$fid)>;
-  def : Pat<(int_riscv_crypdom_lf_c (add GPR:$rs1, simm12_lsb000:$imm), cd_uimm3_timm:$fid),
-            (CD_LF_C GPR:$rs1, simm12_lsb000:$imm, cd_uimm3_timm:$fid)>;
-  def : Pat<(int_riscv_crypdom_sf_d GPR:$rs2, (add GPR:$rs1, simm12_lsb000:$imm), cd_uimm3_timm:$fid),
-            (CD_SF_D GPR:$rs2, GPR:$rs1, simm12_lsb000:$imm, cd_uimm3_timm:$fid)>;
-  def : Pat<(int_riscv_crypdom_sf_c GPR:$rs2, (add GPR:$rs1, simm12_lsb000:$imm), cd_uimm3_timm:$fid),
-            (CD_SF_C GPR:$rs2, GPR:$rs1, simm12_lsb000:$imm, cd_uimm3_timm:$fid)>;
+def AddrRegImmLsb000 : ComplexPattern<iPTR, 2, "SelectAddrRegImmLsb000", [frameindex]>;
 
-  // Base-only patterns
-  def : Pat<(int_riscv_crypdom_lf_d GPR:$rs1, cd_uimm3_timm:$fid),
-            (CD_LF_D GPR:$rs1, 0, cd_uimm3_timm:$fid)>;
-  def : Pat<(int_riscv_crypdom_lf_c GPR:$rs1, cd_uimm3_timm:$fid),
-            (CD_LF_C GPR:$rs1, 0, cd_uimm3_timm:$fid)>;
-  def : Pat<(int_riscv_crypdom_sf_d GPR:$rs2, GPR:$rs1, cd_uimm3_timm:$fid),
-            (CD_SF_D GPR:$rs2, GPR:$rs1, 0, cd_uimm3_timm:$fid)>;
-  def : Pat<(int_riscv_crypdom_sf_c GPR:$rs2, GPR:$rs1, cd_uimm3_timm:$fid),
-            (CD_SF_C GPR:$rs2, GPR:$rs1, 0, cd_uimm3_timm:$fid)>;
+let Predicates = [HasVendorXCrypDom, IsRV64] in {
+  // Base+offset & FrameIndex folding (8-byte aligned signed 12-bit [-2048,+2040])
+  def : Pat<(i64 (int_riscv_crypdom_lf_d (AddrRegImmLsb000 (i64 GPR:$rs1), (i64 simm12_lsb000:$imm)), cd_uimm3_timm:$fid)),
+            (CD_LF_D GPR:$rs1, simm12_lsb000:$imm, cd_uimm3_timm:$fid)>;
+  def : Pat<(i64 (int_riscv_crypdom_lf_c (AddrRegImmLsb000 (i64 GPR:$rs1), (i64 simm12_lsb000:$imm)), cd_uimm3_timm:$fid)),
+            (CD_LF_C GPR:$rs1, simm12_lsb000:$imm, cd_uimm3_timm:$fid)>;
+  def : Pat<(int_riscv_crypdom_sf_d (i64 GPR:$rs2), (AddrRegImmLsb000 (i64 GPR:$rs1), (i64 simm12_lsb000:$imm)), cd_uimm3_timm:$fid),
+            (CD_SF_D GPR:$rs2, GPR:$rs1, simm12_lsb000:$imm, cd_uimm3_timm:$fid)>;
+  def : Pat<(int_riscv_crypdom_sf_c (i64 GPR:$rs2), (AddrRegImmLsb000 (i64 GPR:$rs1), (i64 simm12_lsb000:$imm)), cd_uimm3_timm:$fid),
+            (CD_SF_C GPR:$rs2, GPR:$rs1, simm12_lsb000:$imm, cd_uimm3_timm:$fid)>;
 
   def : Pat<(int_riscv_crypdom_setoid GPR:$rs1),
             (CD_SETOID GPR:$rs1)>;

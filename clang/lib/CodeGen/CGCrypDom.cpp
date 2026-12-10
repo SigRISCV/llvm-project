@@ -925,6 +925,10 @@ void finalizeCrypDomModule(
               TargetKind = 1; // OBJ
             }
           }
+        } else if (isa<llvm::BlockAddress>(FieldInit)) {
+          // Computed-goto jump table label (e.g. &&L_OP_MOVE in Lua).
+          TargetSym = NullPtr;
+          TargetKind = 2; // PC (CD_PC_SR)
         } else {
           // Non-null integer constant cast to pointer (e.g. (void*)0x1234).
           TargetSym = NullPtr;
@@ -957,6 +961,8 @@ void finalizeCrypDomModule(
                 else
                   NextKind = 1;
               }
+            } else if (isa<llvm::BlockAddress>(NextInit)) {
+              NextKind = 2;
             } else {
               NextKind = 3;
             }
@@ -1024,6 +1030,9 @@ void finalizeCrypDomModule(
                   TargetKind = 1; // OBJ
                 }
               }
+            } else if (isa<llvm::BlockAddress>(C)) {
+              TargetSym = NullPtr;
+              TargetKind = 2; // PC (CD_PC_SR)
             } else {
               TargetSym = NullPtr;
               TargetKind = 3; // RAW

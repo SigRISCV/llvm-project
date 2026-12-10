@@ -108,6 +108,10 @@ inline bool isLibCrypDomFunction(llvm::StringRef Name) {
   return Name == "qsort" || Name == "bsearch" ||
          Name == "getopt" || Name == "getopt_long" ||
          Name == "pthread_create" || Name == "pthread_join" ||
+         Name == "pthread_once" || Name == "pthread_key_create" ||
+         Name == "pthread_key_delete" || Name == "pthread_getspecific" ||
+         Name == "pthread_setspecific" ||
+         Name == "atexit" || Name == "exit" ||
          Name == "__crypdom_wrap_argv" || Name == "__crypdom_wrap_envp";
 }
 

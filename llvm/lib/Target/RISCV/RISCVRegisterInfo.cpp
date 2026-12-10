@@ -728,6 +728,10 @@ bool RISCVRegisterInfo::isFrameOffsetLegal(const MachineInstr *MI,
   }
 
   Offset += getFrameIndexInstrOffset(MI, FIOperandNum);
+  unsigned Opc = MI->getOpcode();
+  if (Opc == RISCV::CD_LF_D || Opc == RISCV::CD_LF_C ||
+      Opc == RISCV::CD_SF_D || Opc == RISCV::CD_SF_C)
+    return isInt<12>(Offset) && (Offset & 7) == 0 && Offset <= 2040;
   return isInt<12>(Offset);
 }
 

@@ -1062,7 +1062,7 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
   if (RVFI->hasCrypDomCalleeSave() && RVFI->hasCrypDomFrameOid()) {
     const RISCVInstrInfo *TII = STI.getInstrInfo();
     // Save caller's (sp, V_caller, OID_caller) in t3 (X28) before sp changes.
-    BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X28)
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X7)
         .addReg(SPReg)
         .addImm(0)
         .setMIFlag(MachineInstr::FrameSetup);
@@ -1102,7 +1102,7 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
     if (RVFI->hasCrypDomFrameOid() && !hasFP(MF)) {
       // Preserve caller's (sp, V, OID) in s0 (X8).
       BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X8)
-          .addReg(RISCV::X28, RegState::Kill)
+          .addReg(RISCV::X7, RegState::Kill)
           .addImm(0)
           .setMIFlag(MachineInstr::FrameSetup);
     }
@@ -1152,7 +1152,7 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
       const RISCVInstrInfo *TII = STI.getInstrInfo();
       Register SavedSPReg = hasBP(MF) ? RISCV::X18 : RISCV::X9;
       BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), SavedSPReg)
-          .addReg(RISCV::X28, RegState::Kill)
+          .addReg(RISCV::X7, RegState::Kill)
           .addImm(0)
           .setMIFlag(MachineInstr::FrameSetup);
     }
@@ -1438,7 +1438,7 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
       Register SavedSPReg =
           hasBP(MF) ? RISCV::X18 : (hasFP(MF) ? RISCV::X9 : RISCV::X8);
       // Stash caller's (sp, V, OID) in t3 (X28) before CALLEERESTORE overwrites SavedSPReg.
-      BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X28)
+      BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), RISCV::X7)
           .addReg(SavedSPReg)
           .addImm(0)
           .setMIFlag(MachineInstr::FrameDestroy);
@@ -1464,7 +1464,7 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
     if (RVFI->hasCrypDomFrameOid()) {
       // Atomically restore caller's sp AND caller's ShadowReg (V, OID)!
       BuildMI(MBB, MBBI, DL, TII->get(RISCV::ADDI), SPReg)
-          .addReg(RISCV::X28, RegState::Kill)
+          .addReg(RISCV::X7, RegState::Kill)
           .addImm(0)
           .setMIFlag(MachineInstr::FrameDestroy);
     } else if (StackSize != 0) {

@@ -63,15 +63,21 @@ static bool isPhysArgReg(Register R, unsigned &ArgIdx) {
     ArgIdx = R - RISCV::X10;
     return true;
   }
+  if (R >= RISCV::X28 && R <= RISCV::X31) {
+    ArgIdx = 8 + (R - RISCV::X28);
+    return true;
+  }
   return false;
 }
 
 /// Inspect the IR function parameters to determine which GPR argument registers
-/// (a0..a7) carry pointer-typed values on entry to MF.
+/// (a0..a7, and t3..t6 for FastCC) carry pointer-typed values on entry to MF.
 static void collectPointerArgRegs(const MachineFunction &MF,
                                   SmallVectorImpl<bool> &IsPtrArgReg) {
-  IsPtrArgReg.assign(8, false);
   const Function &F = MF.getFunction();
+  bool IsFastCC = (F.getCallingConv() == CallingConv::Fast);
+  unsigned MaxGPRs = IsFastCC ? 12 : 8;
+  IsPtrArgReg.assign(12, false);
   // main(argc, argv, envp) receives raw kernel stack pointers (V==0) before
   // __crypdom_wrap_argv/__crypdom_wrap_envp wrap them.
   if (F.getName() == "main")
@@ -82,7 +88,7 @@ static void collectPointerArgRegs(const MachineFunction &MF,
     Type *Ty = Arg.getType();
     if (Ty->isFloatingPointTy())
       continue; // passed in fa0..fa7 on lp64d
-    if (GPRIdx >= 8)
+    if (GPRIdx >= MaxGPRs)
       break;
     if (Ty->isPointerTy()) {
       if (!Arg.hasAttribute("crypdom-raw-param"))
