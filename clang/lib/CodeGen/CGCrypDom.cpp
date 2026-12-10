@@ -746,6 +746,51 @@ void maybeEmitCrypDomCallocInit(CodeGenFunction &CGF, llvm::Value *PtrVal,
   CGF.EmitBlock(DoneBB);
 }
 
+static bool llvmTypeContainsPointer(llvm::Type *Ty) {
+  if (!Ty)
+    return false;
+  if (Ty->isPointerTy())
+    return true;
+  if (auto *AT = dyn_cast<llvm::ArrayType>(Ty))
+    return llvmTypeContainsPointer(AT->getElementType());
+  if (auto *ST = dyn_cast<llvm::StructType>(Ty)) {
+    for (llvm::Type *E : ST->elements())
+      if (llvmTypeContainsPointer(E))
+        return true;
+    return false;
+  }
+  if (auto *VT = dyn_cast<llvm::VectorType>(Ty))
+    return llvmTypeContainsPointer(VT->getElementType());
+  return false;
+}
+
+static bool isCrypDomScalarPtrGlobal(const llvm::GlobalVariable *GV,
+                                     bool ProtectAllData) {
+  if (ProtectAllData || !GV || GV->isThreadLocal() ||
+      GV->hasAttribute("crypdom-raw") ||
+      GV->getName() == "__crypdom_environ")
+    return false;
+  llvm::StringRef Sec = GV->getSection();
+  if (Sec == ".crypdom_got" || Sec == ".crypdom_meta" ||
+      Sec == ".crypdom_header")
+    return false;
+  llvm::Type *VTy = GV->getValueType();
+  return VTy && VTy->isPointerTy();
+}
+
+static bool isCrypDomConstPureDataGlobal(const llvm::GlobalVariable *GV,
+                                         bool ProtectAllData) {
+  if (ProtectAllData || !GV || !GV->isConstant() || GV->isThreadLocal() ||
+      GV->hasAttribute("crypdom-raw"))
+    return false;
+  llvm::StringRef Sec = GV->getSection();
+  if (Sec == ".crypdom_got" || Sec == ".crypdom_meta" ||
+      Sec == ".crypdom_header")
+    return false;
+  llvm::Type *VTy = GV->getValueType();
+  return VTy && VTy->isSized() && !llvmTypeContainsPointer(VTy);
+}
+
 void finalizeCrypDomModule(
     CodeGenModule &CGM,
     llvm::ArrayRef<std::pair<const VarDecl *, llvm::GlobalVariable *>> Globals) {
@@ -821,9 +866,14 @@ void finalizeCrypDomModule(
     if (Slots.empty())
       continue;
 
+    const bool ProtectAllData =
+        (CGM.getCodeGenOpts().CrypDomProtectData == "all-64bit");
     const bool IsTLS = GV->isThreadLocal();
-    const uint8_t OwnerKind = IsTLS ? 2 : 1; // 2=TLS, 1=OBJ
-    llvm::Constant *OwnerSym = IsTLS ? NullPtr : static_cast<llvm::Constant *>(GV);
+    const bool IsScalarPc = isCrypDomScalarPtrGlobal(GV, ProtectAllData);
+    const uint8_t OwnerKind =
+        IsTLS ? 2 : (IsScalarPc ? 0 : 1); // 2=TLS, 0=PC_GOT, 1=OBJ
+    llvm::Constant *OwnerSym =
+        (IsTLS || IsScalarPc) ? NullPtr : static_cast<llvm::Constant *>(GV);
     llvm::Constant *Init = GV->getInitializer();
 
     // Coalesce contiguous FormR==0 slots with identical FID into a single
@@ -866,6 +916,10 @@ void finalizeCrypDomModule(
             if (TGV->hasAttribute("crypdom-raw")) {
               TargetSym = NullPtr;
               TargetKind = 3; // RAW
+            } else if (isCrypDomScalarPtrGlobal(TGV, ProtectAllData) ||
+                       isCrypDomConstPureDataGlobal(TGV, ProtectAllData)) {
+              TargetSym = NullPtr; // LLD ignores targetSym for TargetKind=2 (PC)
+              TargetKind = 2; // PC (CD_PC_SR)
             } else {
               TargetSym = const_cast<llvm::GlobalVariable *>(TGV);
               TargetKind = 1; // OBJ
@@ -878,8 +932,9 @@ void finalizeCrypDomModule(
         }
       }
 
-      // Coalesce contiguous NULL pointer slots (e.g. static int *tbl[1024] = {0})
-      if (TargetKind == 0) {
+      // Coalesce contiguous NULL (TargetKind==0) or PC-tagged (TargetKind==2)
+      // pointer slots (e.g. const char *tbl[] string tables and function tables).
+      if (TargetKind == 0 || TargetKind == 2) {
         uint32_t RunCount = 1;
         while (I + RunCount < Slots.size() &&
                Slots[I + RunCount].FormR == 1 &&
@@ -888,12 +943,30 @@ void finalizeCrypDomModule(
                    S.ByteOffset + (uint64_t)RunCount * 8U) {
           llvm::Constant *NextInit =
               extractConstAtOffset(DL, Init, Slots[I + RunCount].ByteOffset);
-          if (NextInit && !NextInit->isNullValue())
+          uint8_t NextKind = 0;
+          if (NextInit && !NextInit->isNullValue()) {
+            if (const llvm::GlobalValue *NGV = getUnderlyingGlobalValue(NextInit)) {
+              if (isa<llvm::Function>(NGV)) {
+                NextKind = 2;
+              } else if (const auto *NTGV = dyn_cast<llvm::GlobalVariable>(NGV)) {
+                if (NTGV->hasAttribute("crypdom-raw"))
+                  NextKind = 3;
+                else if (isCrypDomScalarPtrGlobal(NTGV, ProtectAllData) ||
+                         isCrypDomConstPureDataGlobal(NTGV, ProtectAllData))
+                  NextKind = 2;
+                else
+                  NextKind = 1;
+              }
+            } else {
+              NextKind = 3;
+            }
+          }
+          if (NextKind != TargetKind)
             break;
           ++RunCount;
         }
         PushRec(FieldAddr, OwnerSym, NullPtr, static_cast<uint8_t>(S.FID), 1,
-                OwnerKind, /*TargetKind=NONE*/ 0, RunCount);
+                OwnerKind, TargetKind, RunCount);
         I += RunCount;
         continue;
       }
@@ -925,19 +998,27 @@ void finalizeCrypDomModule(
                   ? llvm::ConstantExpr::getGetElementPtr(
                         I8Ty, &GV, llvm::ConstantInt::get(I64Ty, BaseOff))
                   : static_cast<llvm::Constant *>(&GV);
+          const bool ProtectAllData =
+              (CGM.getCodeGenOpts().CrypDomProtectData == "all-64bit");
           llvm::Constant *TargetSym = NullPtr;
           uint8_t TargetKind = 0; // NONE (NULL)
+          bool IsFuncTarget = false;
           if (!C->isNullValue()) {
             if (const llvm::GlobalValue *TargetGV =
                     getUnderlyingGlobalValue(C)) {
               if (isa<llvm::Function>(TargetGV)) {
                 TargetSym = const_cast<llvm::GlobalValue *>(TargetGV);
                 TargetKind = 2; // FUNC
+                IsFuncTarget = true;
               } else if (const auto *TGV =
                              dyn_cast<llvm::GlobalVariable>(TargetGV)) {
                 if (TGV->hasAttribute("crypdom-raw")) {
                   TargetSym = NullPtr;
                   TargetKind = 3; // RAW
+                } else if (isCrypDomScalarPtrGlobal(TGV, ProtectAllData) ||
+                           isCrypDomConstPureDataGlobal(TGV, ProtectAllData)) {
+                  TargetSym = NullPtr; // LLD ignores targetSym for TargetKind=2 (PC)
+                  TargetKind = 2; // PC (CD_PC_SR)
                 } else {
                   TargetSym = const_cast<llvm::GlobalVariable *>(TGV);
                   TargetKind = 1; // OBJ
@@ -949,9 +1030,13 @@ void finalizeCrypDomModule(
             }
           }
           const bool IsTLS = GV.isThreadLocal();
-          const uint8_t SlotFid = (TargetKind == 2) ? FnPtrFid : PtrFid;
-          PushRec(FieldAddr, IsTLS ? NullPtr : static_cast<llvm::Constant *>(&GV),
-                  TargetSym, SlotFid, /*FormR=*/1, IsTLS ? 2 : 1, TargetKind, 1);
+          const bool IsScalarPc = isCrypDomScalarPtrGlobal(&GV, ProtectAllData);
+          const uint8_t OwnerKind = IsTLS ? 2 : (IsScalarPc ? 0 : 1);
+          llvm::Constant *OwnerSym =
+              (IsTLS || IsScalarPc) ? NullPtr : static_cast<llvm::Constant *>(&GV);
+          const uint8_t SlotFid = IsFuncTarget ? FnPtrFid : PtrFid;
+          PushRec(FieldAddr, OwnerSym,
+                  TargetSym, SlotFid, /*FormR=*/1, OwnerKind, TargetKind, 1);
           return;
         }
         if (auto *CS = dyn_cast<llvm::ConstantStruct>(C)) {
@@ -978,10 +1063,17 @@ void finalizeCrypDomModule(
                         Off ? llvm::ConstantExpr::getGetElementPtr(
                                   I8Ty, &GV, llvm::ConstantInt::get(I64Ty, Off))
                             : static_cast<llvm::Constant *>(&GV);
+                    const bool ProtectAllData =
+                        (CGM.getCodeGenOpts().CrypDomProtectData == "all-64bit");
                     const bool IsTLS = GV.isThreadLocal();
-                    PushRec(FieldAddr,
-                            IsTLS ? NullPtr : static_cast<llvm::Constant *>(&GV),
-                            NullPtr, PtrFid, /*FormR=*/1, IsTLS ? 2 : 1,
+                    const bool IsScalarPc =
+                        isCrypDomScalarPtrGlobal(&GV, ProtectAllData);
+                    const uint8_t OwnerKind = IsTLS ? 2 : (IsScalarPc ? 0 : 1);
+                    llvm::Constant *OwnerSym =
+                        (IsTLS || IsScalarPc) ? NullPtr
+                                              : static_cast<llvm::Constant *>(&GV);
+                    PushRec(FieldAddr, OwnerSym,
+                            NullPtr, PtrFid, /*FormR=*/1, OwnerKind,
                             /*TargetKind=NONE*/ 0, 1);
                   }
                 } else if (auto *ST = dyn_cast<llvm::StructType>(T)) {

@@ -769,6 +769,20 @@ PreservedAnalyses RISCVCrypDomEarlyLowerPass::run(Module &M,
   return PreservedAnalyses::all();
 }
 
+static bool isCrypDomScalarPtrGlobal(const GlobalVariable *GV,
+                                     bool ProtectAllData) {
+  if (ProtectAllData || !GV || GV->isThreadLocal() ||
+      GV->hasAttribute("crypdom-raw") ||
+      GV->getName() == "__crypdom_environ")
+    return false;
+  StringRef Sec = GV->getSection();
+  if (Sec == ".crypdom_got" || Sec == ".crypdom_meta" ||
+      Sec == ".crypdom_header")
+    return false;
+  Type *VTy = GV->getValueType();
+  return VTy && VTy->isPointerTy();
+}
+
 static bool runCrypDomLateLower(Module &M) {
   if (!isCrypDomEnabled(M))
     return false;
@@ -1198,6 +1212,10 @@ static bool runCrypDomLateLower(Module &M) {
               if (TGVar->hasAttribute("crypdom-raw")) {
                 TargetSym = NullP;
                 TargetKind = 3; // RAW
+              } else if (isCrypDomScalarPtrGlobal(
+                             TGVar, getCrypDomProtectData(M) == "all-64bit")) {
+                TargetSym = const_cast<GlobalVariable *>(TGVar);
+                TargetKind = 2; // PC (CD_PC_SR)
               } else {
                 TargetSym = const_cast<GlobalVariable *>(TGVar);
                 TargetKind = 1; // OBJ
@@ -1272,9 +1290,18 @@ static bool runCrypDomLateLower(Module &M) {
     if (It != GotSlotMap.end())
       return It->second;
     std::string SlotName = ("__crypdom_got." + GV->getName()).str();
+    bool UseComdat = !GV->hasLocalLinkage();
     auto *Slot = new GlobalVariable(
-        M, PtrTy, /*isConstant=*/true, GlobalValue::InternalLinkage, GV,
-        SlotName);
+        M, PtrTy, /*isConstant=*/true,
+        UseComdat ? GlobalValue::LinkOnceODRLinkage
+                  : GlobalValue::InternalLinkage,
+        GV, SlotName);
+    if (UseComdat) {
+      Slot->setVisibility(GlobalValue::HiddenVisibility);
+      Comdat *C = M.getOrInsertComdat(SlotName);
+      C->setSelectionKind(Comdat::Any);
+      Slot->setComdat(C);
+    }
     Slot->setSection(".crypdom_got");
     Slot->setAlignment(Align(8));
     GotSlotMap[GV] = Slot;
@@ -1327,10 +1354,12 @@ static bool runCrypDomLateLower(Module &M) {
                   !typeContainsPointer(VTy) &&
                   GV->getName() != "__crypdom_environ" &&
                   !globalHasCrypDomSlotAccessInFunction(GV, F, DT);
-              if (PureData) {
-                // Pure-data globals (.str, scalar arrays/structs) carry no
-                // pointer slots; materialize via PC-relative auipc+addi so
-                // hardware assigns V=1, OID=CD_PC_SR at zero GOT/load cost.
+              bool ScalarPtrPc = isCrypDomScalarPtrGlobal(GV, ProtectAllData);
+              if (PureData || ScalarPtrPc) {
+                // Pure-data globals and 8-byte scalar global pointers
+                // materialize via PC-relative auipc+addi (V=1, OID=CD_PC_SR),
+                // eliminating redundant .crypdom_got indirection while keeping
+                // unique per-object OIDs for all pointer-bearing arrays/structs.
                 GV->addAttribute("crypdom-pcrel");
               } else {
                 UsedGlobals.push_back(GV);
@@ -1840,6 +1869,7 @@ static bool runCrypDomLateLower(Module &M) {
     Constant *NullP = ConstantPointerNull::get(cast<PointerType>(PtrTy));
     SmallVector<Constant *, 32> Records(SynthMetaRecords.begin(),
                                         SynthMetaRecords.end());
+    SmallVector<GlobalValue *, 32> UsedMetaGVs;
     for (auto [Slot, TargetGV] : NewGotEntries) {
       Constant *Fields[] = {
           Slot,
@@ -1851,15 +1881,33 @@ static bool runCrypDomLateLower(Module &M) {
           ConstantInt::get(I8Ty, 1U), // target_kind = 1 (OBJ)
           ConstantInt::get(I32Ty, 1U),
       };
-      Records.push_back(ConstantStruct::get(RecTy, Fields));
+      Constant *Rec = ConstantStruct::get(RecTy, Fields);
+      if (Comdat *C = Slot->getComdat()) {
+        ArrayType *OneTy = ArrayType::get(RecTy, 1);
+        auto *MetaSlot = new GlobalVariable(
+            M, OneTy, /*isConstant=*/true, GlobalValue::LinkOnceODRLinkage,
+            ConstantArray::get(OneTy, {Rec}),
+            ("__crypdom_meta_got." + TargetGV->getName()).str());
+        MetaSlot->setVisibility(GlobalValue::HiddenVisibility);
+        MetaSlot->setComdat(C);
+        MetaSlot->setSection(".crypdom_meta");
+        MetaSlot->setAlignment(Align(8));
+        UsedMetaGVs.push_back(MetaSlot);
+      } else {
+        Records.push_back(Rec);
+      }
     }
-    ArrayType *ArrTy = ArrayType::get(RecTy, Records.size());
-    auto *MetaGV = new GlobalVariable(
-        M, ArrTy, /*isConstant=*/true, GlobalValue::InternalLinkage,
-        ConstantArray::get(ArrTy, Records), "__crypdom_meta_got");
-    MetaGV->setSection(".crypdom_meta");
-    MetaGV->setAlignment(Align(8));
-    appendToCompilerUsed(M, {MetaGV});
+    if (!Records.empty()) {
+      ArrayType *ArrTy = ArrayType::get(RecTy, Records.size());
+      auto *MetaGV = new GlobalVariable(
+          M, ArrTy, /*isConstant=*/true, GlobalValue::InternalLinkage,
+          ConstantArray::get(ArrTy, Records), "__crypdom_meta_got");
+      MetaGV->setSection(".crypdom_meta");
+      MetaGV->setAlignment(Align(8));
+      UsedMetaGVs.push_back(MetaGV);
+    }
+    if (!UsedMetaGVs.empty())
+      appendToCompilerUsed(M, UsedMetaGVs);
   }
 
   M.addModuleFlag(Module::Override, "crypdom-early-lowered", 1U);
