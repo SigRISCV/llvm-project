@@ -66,6 +66,7 @@ add_llvm_target(RISCVCodeGen
   RISCVSubtarget.cpp
   RISCVCrypDomEarlyLower.cpp
   RISCVCrypDomVRegClassifier.cpp
+  RISCVCrypDomPostRASched.cpp
   RISCVTargetMachine.cpp
   RISCVTargetObjectFile.cpp
   RISCVTargetTransformInfo.cpp
