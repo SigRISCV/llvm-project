@@ -638,19 +638,35 @@ bool RISCVPassConfig::addILPOpts() {
   return true;
 }
 
+namespace {
+struct CrypDomPromotePass : PassInfoMixin<CrypDomPromotePass> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    if (!F.getParent() || !F.getParent()->getModuleFlag("crypdom-enabled"))
+      return PreservedAnalyses::all();
+    return PromotePass().run(F, AM);
+  }
+};
+struct CrypDomEarlyCSEPass : PassInfoMixin<CrypDomEarlyCSEPass> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    if (!F.getParent() || !F.getParent()->getModuleFlag("crypdom-enabled"))
+      return PreservedAnalyses::all();
+    return EarlyCSEPass(/*UseMemorySSA=*/true).run(F, AM);
+  }
+};
+} // namespace
+
 void RISCVTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
   PB.registerPipelineStartEPCallback(
       [](ModulePassManager &MPM, OptimizationLevel Level) {
         if (Level != OptimizationLevel::O0)
-          MPM.addPass(createModuleToFunctionPassAdaptor(PromotePass()));
+          MPM.addPass(createModuleToFunctionPassAdaptor(CrypDomPromotePass()));
         MPM.addPass(RISCVCrypDomEarlyLowerPass());
       });
   PB.registerOptimizerLastEPCallback(
       [](ModulePassManager &MPM, OptimizationLevel Level, ThinOrFullLTOPhase) {
         MPM.addPass(RISCVCrypDomLateLowerPass());
         if (Level != OptimizationLevel::O0)
-          MPM.addPass(createModuleToFunctionPassAdaptor(
-              EarlyCSEPass(/*UseMemorySSA=*/true)));
+          MPM.addPass(createModuleToFunctionPassAdaptor(CrypDomEarlyCSEPass()));
       });
   PB.registerLateLoopOptimizationsEPCallback([=](LoopPassManager &LPM,
                                                  OptimizationLevel Level) {
