@@ -383,10 +383,12 @@ public:
         } else if (Opc == RISCV::CD_SF_D) {
           if (MI.getNumOperands() >= 2 && MI.getOperand(1).isReg())
             MarkDemand(MI.getOperand(1).getReg());
-        } else if (MI.mayLoadOrStore() && MI.getNumOperands() >= 2) {
-          // Base address operand of any load/store (op 1 on RISC-V).
-          if (MI.getOperand(1).isReg())
-            MarkDemand(MI.getOperand(1).getReg());
+        } else if (Opc == RISCV::CD_CRYPDEBUG || MI.isInlineAsm() ||
+                   MI.isIndirectBranch()) {
+          for (const MachineOperand &MO : MI.operands()) {
+            if (MO.isReg() && MO.isUse())
+              MarkDemand(MO.getReg());
+          }
         } else if (Opc == RISCV::COPY && MI.getNumOperands() >= 2 &&
                    MI.getOperand(0).isReg() && MI.getOperand(1).isReg() &&
                    MI.getOperand(0).getReg() == RISCV::X10 && FnReturnsPtr) {
@@ -420,8 +422,26 @@ public:
             break;
           }
         }
-        if (!Callee)
+        if (!Callee) {
+          // Indirect CrypDom call: protect the function pointer target itself
+          // and any VReg copied into argument registers a0..a7.
+          for (const MachineOperand &MO : MI.operands()) {
+            if (MO.isReg() && MO.isUse())
+              MarkDemand(MO.getReg());
+          }
+          for (auto It = MI.getIterator(); It != MBB.begin();) {
+            --It;
+            if (It->isCall())
+              break;
+            if (It->getOpcode() == RISCV::COPY && It->getNumOperands() >= 2 &&
+                It->getOperand(0).isReg() && It->getOperand(1).isReg()) {
+              unsigned AIdx = 0;
+              if (isPhysArgReg(It->getOperand(0).getReg(), AIdx) && AIdx < 8)
+                MarkDemand(It->getOperand(1).getReg());
+            }
+          }
           continue;
+        }
         bool CalleeFast = (Callee->getCallingConv() == CallingConv::Fast);
         unsigned MaxG = CalleeFast ? 12 : 8;
         SmallVector<bool, 12> PtrArgs(12, false);
@@ -442,6 +462,10 @@ public:
             uint64_t Sz = Callee->getDataLayout().getTypeAllocSize(Ty);
             GIdx += (Sz > 8) ? 2 : 1;
           }
+        }
+        if (Callee->isVarArg()) {
+          for (unsigned I = GIdx; I < MaxG; ++I)
+            PtrArgs[I] = true;
         }
         for (auto It = MI.getIterator(); It != MBB.begin();) {
           --It;
@@ -474,9 +498,18 @@ public:
           if (Def->getOperand(I).isReg())
             MarkDemand(Def->getOperand(I).getReg());
         }
-      } else if (DOpc == RISCV::ADDI || DOpc == RISCV::ANDI) {
+      } else if (DOpc == RISCV::ADDI || DOpc == RISCV::ANDI ||
+                 DOpc == RISCV::ORI || DOpc == RISCV::SUB) {
         if (Def->getNumOperands() >= 2 && Def->getOperand(1).isReg())
           MarkDemand(Def->getOperand(1).getReg());
+      } else if (DOpc == RISCV::ADD || DOpc == RISCV::AND ||
+                 DOpc == RISCV::OR) {
+        if (Def->getNumOperands() >= 3) {
+          if (Def->getOperand(1).isReg())
+            MarkDemand(Def->getOperand(1).getReg());
+          if (Def->getOperand(2).isReg())
+            MarkDemand(Def->getOperand(2).getReg());
+        }
       } else if (DOpc == RISCV::Select_GPR_Using_CC_GPR) {
         unsigned N = Def->getNumOperands();
         if (N >= 5) {
@@ -516,9 +549,71 @@ public:
       }
     }
 
+    // Fail-safe forward closure check: returns true ONLY if it is proven that
+    // VReg and every SSA value transitively derived from it ONLY feed plain
+    // non-CrypDom loads/stores (base addr), integer comparisons/branches, or
+    // virtual-register arithmetic — NEVER touching any physical register, call,
+    // return, indirect jump, inline asm, or CrypDom instruction. Such a VReg's
+    // ShadowReg (V, OID) is dead everywhere and must not be spilled with sf.c
+    // (which would fault on LSR pointer IVs like `NULL + 4` with V==0).
+    auto shadowRegProvablyDead = [&](Register StartVReg) -> bool {
+      DenseSet<Register> Visited;
+      SmallVector<Register, 16> WL;
+      Visited.insert(StartVReg);
+      WL.push_back(StartVReg);
+      while (!WL.empty()) {
+        Register Cur = WL.pop_back_val();
+        for (const MachineOperand &UseMO : MRI.use_nodbg_operands(Cur)) {
+          const MachineInstr *UI = UseMO.getParent();
+          unsigned UIdx = UI->getOperandNo(&UseMO);
+          unsigned UOpc = UI->getOpcode();
+          // Any CrypDom instruction, call, return, indirect branch, or inline
+          // asm may consume ShadowReg.
+          if (UOpc == RISCV::CD_LF_C || UOpc == RISCV::CD_LF_D ||
+              UOpc == RISCV::CD_SF_C || UOpc == RISCV::CD_SF_D ||
+              UOpc == RISCV::CD_SETOID || UOpc == RISCV::CD_RSTOID ||
+              UOpc == RISCV::CD_SWITCHS || UOpc == RISCV::CD_CRYPDEBUG ||
+              UOpc == RISCV::CD_CALLEESAVE || UOpc == RISCV::CD_CALLEERESTORE ||
+              UI->isCall() || UI->isReturn() || UI->isIndirectBranch() ||
+              UI->isInlineAsm())
+            return false;
+          // Pure conditional branches comparing registers never read ShadowReg.
+          if (UI->isConditionalBranch())
+            continue;
+          // Plain (non-CrypDom) scalar load/store using Cur as BASE (op 1):
+          // hardware only uses the GPR VA, never SR[base].
+          if (UI->mayLoadOrStore()) {
+            if (UIdx == 1 && !UI->hasOrderedMemoryRef())
+              continue;
+            // Storing Cur as data or atomic op -> keep conservative.
+            return false;
+          }
+          // Otherwise, UI defines a register. If it writes a physical register
+          // (e.g. COPY to a0..a7 for a call/return), ShadowReg may escape!
+          if (UI->getNumOperands() == 0 || !UI->getOperand(0).isReg() ||
+              !UI->getOperand(0).isDef())
+            return false;
+          Register OutReg = UI->getOperand(0).getReg();
+          if (!OutReg.isVirtual())
+            return false;
+          // Pure comparison producing 0/1 boolean does not propagate ShadowReg.
+          if (UOpc == RISCV::SLT || UOpc == RISCV::SLTU ||
+              UOpc == RISCV::SLTI || UOpc == RISCV::SLTIU ||
+              UOpc == RISCV::XOR || UOpc == RISCV::XORI)
+            continue;
+          // Any other virtual-reg op (ADDI, ADD, SUB, PHI, COPY, Select, etc.):
+          // continue checking its transitive uses.
+          if (Visited.insert(OutReg).second)
+            WL.push_back(OutReg);
+        }
+      }
+      return true;
+    };
+
     // Commit final classifications into RISCVMachineFunctionInfo.
     for (auto [VReg, C] : Map) {
-      if (C == RegClass::Unknown)
+      if (C == RegClass::Unknown ||
+          (C == RegClass::DomPtr && shadowRegProvablyDead(VReg)))
         C = RegClass::PlainData;
       RVFI->setCrypDomVRegClass(VReg, C);
     }

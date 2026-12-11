@@ -112,7 +112,6 @@ def : WriteRes<WriteSTB, [GenericOOOLSU]>;
 def : WriteRes<WriteSTH, [GenericOOOLSU]>;
 def : WriteRes<WriteSTW, [GenericOOOLSU]>;
 def : WriteRes<WriteSTD, [GenericOOOLSU]>;
-let Latency = 3 in
 def : WriteRes<WriteCrypDomSTD, [GenericOOOLSU]>;
 
 //===----------------------------------------------------------------------===//

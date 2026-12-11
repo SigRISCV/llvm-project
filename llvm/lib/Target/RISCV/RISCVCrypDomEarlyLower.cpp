@@ -96,6 +96,8 @@ bool isLibCrypDomName(StringRef Name) {
          Name == "pthread_key_create" || Name == "pthread_key_delete" ||
          Name == "pthread_getspecific" || Name == "pthread_setspecific" ||
          Name == "atexit" || Name == "exit" ||
+         Name == "__crypdom_execve" || Name == "__crypdom_execv" ||
+         Name == "__crypdom_execvp" ||
          Name == "__crypdom_posix_memalign" || Name == "__crypdom_wrap_argv" ||
          Name == "__crypdom_wrap_envp" || Name == "__crypdom_vfprintf" ||
          Name == "__crypdom_vprintf" || Name == "__crypdom_vsprintf" ||
@@ -873,7 +875,9 @@ static bool runCrypDomLateLower(Module &M) {
       SmallVector<CallBase *, 8> ToRedir;
       for (User *U : OrigFn->users()) {
         if (auto *CB = dyn_cast<CallBase>(U)) {
-          if (CB->getCalledFunction() == OrigFn && !isRawFunction(*CB->getFunction()))
+          if (CB->getCalledFunction() == OrigFn &&
+              !isRawFunction(*CB->getFunction()) &&
+              CB->getFunction()->getName() != WrapName)
             ToRedir.push_back(CB);
         }
       }
@@ -949,13 +953,16 @@ static bool runCrypDomLateLower(Module &M) {
   // Also redirect CrypDom calls to setjmp/longjmp/sigsetjmp/siglongjmp
   // to CrypDom-native libcrypdom wrappers (preserving ShadowRegs and CDCSR.EN).
   for (const char *JName : {"setjmp", "longjmp", "_setjmp", "_longjmp",
-                            "sigsetjmp", "siglongjmp"}) {
+                            "sigsetjmp", "siglongjmp",
+                            "execve", "execv", "execvp"}) {
     if (Function *OrigFn = M.getFunction(JName); OrigFn && OrigFn->isDeclaration()) {
       std::string WrapName = std::string("__crypdom_") + JName;
       SmallVector<CallBase *, 8> ToRedir;
       for (User *U : OrigFn->users()) {
         if (auto *CB = dyn_cast<CallBase>(U)) {
-          if (CB->getCalledFunction() == OrigFn && !isRawFunction(*CB->getFunction()))
+          if (CB->getCalledFunction() == OrigFn &&
+              !isRawFunction(*CB->getFunction()) &&
+              CB->getFunction()->getName() != WrapName)
             ToRedir.push_back(CB);
         }
       }
@@ -1847,8 +1854,10 @@ static bool runCrypDomLateLower(Module &M) {
           }
           if (const auto *BO = dyn_cast<BinaryOperator>(Usr)) {
             unsigned Opc = BO->getOpcode();
-            if (Opc == Instruction::Or ||
-                Opc == Instruction::Xor || Opc == Instruction::Shl ||
+            // Note: Do NOT skip Instruction::Or here — LLVM SelectionDAG
+            // lowers `or disjoint` (and `or` with no common bits) to ADD/ADDI,
+            // which propagates ShadowReg V==1 onto the integer result!
+            if (Opc == Instruction::Xor || Opc == Instruction::Shl ||
                 Opc == Instruction::LShr || Opc == Instruction::AShr ||
                 Opc == Instruction::Mul || Opc == Instruction::UDiv ||
                 Opc == Instruction::SDiv || Opc == Instruction::URem ||

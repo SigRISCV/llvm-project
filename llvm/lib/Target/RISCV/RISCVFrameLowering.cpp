@@ -1108,25 +1108,38 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
     }
     int64_t CSOff = static_cast<int64_t>(RealStackSize) + RVFI->getCrypDomCSOffset();
     unsigned Seq = RVFI->getCrypDomSeq();
+    auto addCrypDomCSImplicitRegs = [&](MachineInstrBuilder &MIB,
+                                        unsigned RegFlags) {
+      static const MCPhysReg SRegs[12] = {
+          RISCV::X8,  RISCV::X9,  RISCV::X18, RISCV::X19,
+          RISCV::X20, RISCV::X21, RISCV::X22, RISCV::X23,
+          RISCV::X24, RISCV::X25, RISCV::X26, RISCV::X27};
+      if (RVFI->getCrypDomHasRA())
+        MIB.addReg(RISCV::X1, RegFlags);
+      for (unsigned I = 0, E = RVFI->getCrypDomSCount(); I < E && I < 12; ++I)
+        MIB.addReg(SRegs[I], RegFlags);
+    };
     if (Seq == 0x10) {
       // ra-only frame: single sf.c ra (no vmap slot or store needed!).
       emitCrypDomStoreCS(RISCV::X1, CSOff, /*IsKill=*/false);
     } else if (Seq != 0) {
       if (isInt<12>(CSOff) && (CSOff & 7) == 0 && CSOff <= 2040) {
-        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
-            .addImm(Seq)
-            .addReg(SPReg)
-            .addImm(CSOff)
-            .setMIFlag(MachineInstr::FrameSetup);
+        auto MIB = BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
+                       .addImm(Seq)
+                       .addReg(SPReg)
+                       .addImm(CSOff)
+                       .setMIFlag(MachineInstr::FrameSetup);
+        addCrypDomCSImplicitRegs(MIB, RegState::Implicit);
       } else {
         RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
                       StackOffset::getFixed(CSOff), MachineInstr::FrameSetup,
                       Align(8));
-        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
-            .addImm(Seq)
-            .addReg(RISCV::X6, RegState::Kill)
-            .addImm(0)
-            .setMIFlag(MachineInstr::FrameSetup);
+        auto MIB = BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEESAVE))
+                       .addImm(Seq)
+                       .addReg(RISCV::X6, RegState::Kill)
+                       .addImm(0)
+                       .setMIFlag(MachineInstr::FrameSetup);
+        addCrypDomCSImplicitRegs(MIB, RegState::Implicit);
       }
     }
     if (RVFI->hasCrypDomFrameOid() && !RVFI->hasCrypDomOldSPSlot() && !hasFP(MF)) {
@@ -1500,25 +1513,38 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
     }
     int64_t CSOff = static_cast<int64_t>(RealStackSize) + RVFI->getCrypDomCSOffset();
     unsigned Seq = RVFI->getCrypDomSeq();
+    auto addCrypDomCRImplicitRegs = [&](MachineInstrBuilder &MIB,
+                                        unsigned RegFlags) {
+      static const MCPhysReg SRegs[12] = {
+          RISCV::X8,  RISCV::X9,  RISCV::X18, RISCV::X19,
+          RISCV::X20, RISCV::X21, RISCV::X22, RISCV::X23,
+          RISCV::X24, RISCV::X25, RISCV::X26, RISCV::X27};
+      if (RVFI->getCrypDomHasRA())
+        MIB.addReg(RISCV::X1, RegFlags);
+      for (unsigned I = 0, E = RVFI->getCrypDomSCount(); I < E && I < 12; ++I)
+        MIB.addReg(SRegs[I], RegFlags);
+    };
     if (Seq == 0x10) {
       // ra-only frame: single lf.c ra (no vmap load or decrypt!).
       emitCrypDomLoadCS(RISCV::X1, CSOff);
     } else if (Seq != 0) {
       if (isInt<12>(CSOff) && (CSOff & 7) == 0 && CSOff <= 2040) {
-        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
-            .addImm(Seq)
-            .addReg(SPReg)
-            .addImm(CSOff)
-            .setMIFlag(MachineInstr::FrameDestroy);
+        auto MIB = BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
+                       .addImm(Seq)
+                       .addReg(SPReg)
+                       .addImm(CSOff)
+                       .setMIFlag(MachineInstr::FrameDestroy);
+        addCrypDomCRImplicitRegs(MIB, RegState::ImplicitDefine);
       } else {
         RI->adjustReg(MBB, MBBI, DL, RISCV::X6, SPReg,
                       StackOffset::getFixed(CSOff), MachineInstr::FrameDestroy,
                       Align(8));
-        BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
-            .addImm(Seq)
-            .addReg(RISCV::X6, RegState::Kill)
-            .addImm(0)
-            .setMIFlag(MachineInstr::FrameDestroy);
+        auto MIB = BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_CALLEERESTORE))
+                       .addImm(Seq)
+                       .addReg(RISCV::X6, RegState::Kill)
+                       .addImm(0)
+                       .setMIFlag(MachineInstr::FrameDestroy);
+        addCrypDomCRImplicitRegs(MIB, RegState::ImplicitDefine);
       }
     }
     if (RVFI->hasCrypDomFrameOid()) {

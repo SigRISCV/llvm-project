@@ -182,7 +182,17 @@ bool RISCVFoldMemOffset::foldOffset(
       case RISCV::LD:
       case RISCV::FLD:
       case RISCV::SD:
-      case RISCV::FSD: {
+      case RISCV::FSD:
+      case RISCV::CD_LF_C:
+      case RISCV::CD_LF_D:
+      case RISCV::CD_SF_C:
+      case RISCV::CD_SF_D: {
+        unsigned UserOpc = User.getOpcode();
+        bool IsCrypDom = (UserOpc == RISCV::CD_LF_C ||
+                          UserOpc == RISCV::CD_LF_D ||
+                          UserOpc == RISCV::CD_SF_C ||
+                          UserOpc == RISCV::CD_SF_D);
+
         // Can't fold into store value.
         if (User.getOperand(0).getReg() == Reg)
           return false;
@@ -191,9 +201,10 @@ bool RISCVFoldMemOffset::foldOffset(
         if (!User.getOperand(2).isImm())
           return false;
 
-        // Require at least one operation between the ADDI and the load/store.
-        // We have other optimizations that should handle the simple case.
-        if (User.getOperand(1).getReg() == OrigReg)
+        // For standard RISC-V loads/stores, require at least one operation
+        // between ADDI and load/store; for CrypDom lf/sf, also fold direct
+        // 8-byte aligned ADDI offsets that survived ISel.
+        if (!IsCrypDom && User.getOperand(1).getReg() == OrigReg)
           return false;
 
         auto I = RegToOffsetMap.find(User.getOperand(1).getReg());
@@ -203,8 +214,12 @@ bool RISCVFoldMemOffset::foldOffset(
         int64_t LocalOffset = User.getOperand(2).getImm();
         assert(isInt<12>(LocalOffset));
         int64_t CombinedOffset = (uint64_t)LocalOffset + (uint64_t)I->second;
-        if (!isInt<12>(CombinedOffset))
+        if (IsCrypDom) {
+          if (!isShiftedInt<9, 3>(CombinedOffset))
+            return false;
+        } else if (!isInt<12>(CombinedOffset)) {
           return false;
+        }
 
         FoldableInstrs[&User] = CombinedOffset;
         continue;
