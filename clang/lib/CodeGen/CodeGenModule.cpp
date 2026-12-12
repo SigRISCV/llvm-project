@@ -2919,6 +2919,11 @@ void CodeGenModule::SetCommonAttributes(GlobalDecl GD, llvm::GlobalValue *GV) {
           if (FD->hasAttr<CrypDomRawAttr>())
             Fn->addFnAttr(llvm::Attribute::NoInline);
         }
+        for (const auto *AA : FD->specific_attrs<AnnotateAttr>()) {
+          if (AA->getAnnotation().starts_with("crypdom_zero_alloc:"))
+            Fn->addFnAttr("crypdom-zero-alloc",
+                          AA->getAnnotation().drop_front(19));
+        }
         if (Fn->getName() == "main") {
           auto isRawMainParam = [](const ParmVarDecl *PVD) {
             if (!PVD)
@@ -3270,11 +3275,17 @@ void CodeGenModule::SetFunctionAttributes(GlobalDecl GD, llvm::Function *F,
   setLinkageForGV(F, FD);
   setGVProperties(F, FD);
 
-  if (LangOpts.CrypDom &&
-      crypdom::isExternalRawFunction(FD, Context.getSourceManager())) {
-    F->addFnAttr("crypdom-raw");
-    if (FD->hasAttr<CrypDomRawAttr>())
-      F->addFnAttr(llvm::Attribute::NoInline);
+  if (LangOpts.CrypDom) {
+    if (crypdom::isExternalRawFunction(FD, Context.getSourceManager())) {
+      F->addFnAttr("crypdom-raw");
+      if (FD->hasAttr<CrypDomRawAttr>())
+        F->addFnAttr(llvm::Attribute::NoInline);
+    }
+    for (const auto *AA : FD->specific_attrs<AnnotateAttr>()) {
+      if (AA->getAnnotation().starts_with("crypdom_zero_alloc:"))
+        F->addFnAttr("crypdom-zero-alloc",
+                      AA->getAnnotation().drop_front(19));
+    }
   }
 
 

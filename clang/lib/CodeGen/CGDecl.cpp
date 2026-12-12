@@ -440,6 +440,11 @@ void CodeGenFunction::EmitStaticVarDecl(const VarDecl &D,
   }
 
   var->setAlignment(alignment.getAsAlign());
+  if (getLangOpts().CrypDom) {
+    if (crypdom_cg::isFunctionCrypDomSkipped(*this))
+      var->addAttribute("crypdom-raw");
+    CGM.recordCrypDomGlobal(&D, var);
+  }
 
   if (D.hasAttr<AnnotateAttr>())
     CGM.AddGlobalAnnotations(&D, var);

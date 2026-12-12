@@ -4537,8 +4537,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     Value *SizeVal = EmitScalarExpr(E->getArg(1));
     EmitNonNullArgCheck(Dest, E->getArg(0)->getType(),
                         E->getArg(0)->getExprLoc(), FD, 0);
-    auto *I = Builder.CreateMemSet(Dest, Builder.getInt8(0), SizeVal, false);
-    addInstToNewSourceAtom(I, nullptr);
+    Value *ZeroI8 = Builder.getInt8(0);
+    if (!crypdom_cg::tryEmitCrypDomMemSet(*this, E, Dest, ZeroI8, SizeVal)) {
+      auto *I = Builder.CreateMemSet(Dest, ZeroI8, SizeVal, false);
+      addInstToNewSourceAtom(I, nullptr);
+    }
     return RValue::get(nullptr);
   }
 

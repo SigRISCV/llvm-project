@@ -1900,10 +1900,12 @@ private:
   void EmitMultiVersionFunctionDefinition(GlobalDecl GD, llvm::GlobalValue *GV);
 
   void EmitGlobalVarDefinition(const VarDecl *D, bool IsTentative = false);
+public:
   void recordCrypDomGlobal(const VarDecl *D, llvm::GlobalVariable *GV) {
     if (LangOpts.CrypDom && D && GV)
       CrypDomGlobals.emplace_back(D, GV);
   }
+private:
   void EmitAliasDefinition(GlobalDecl GD);
   void emitIFuncDefinition(GlobalDecl GD);
   void emitCPUDispatchDefinition(GlobalDecl GD);

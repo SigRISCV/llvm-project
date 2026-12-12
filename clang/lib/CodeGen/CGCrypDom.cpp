@@ -163,22 +163,36 @@ void emitElementZeroInit(CodeGenFunction &CGF, llvm::Value *DestI8,
 
 /// Recover the concrete element QualType from a memcpy/memmove/memset argument
 /// expression by stripping implicit casts (e.g. `struct Node *` -> `void *`).
-QualType getMemOpElemType(const Expr *Arg) {
+QualType getMemOpElemType(const Expr *Arg, bool StripExplicitCasts = false) {
   if (!Arg)
     return QualType();
-  const Expr *Stripped = Arg->IgnoreParenImpCasts();
-  QualType T = Stripped->getType();
-  if (const auto *AT = T->getAsArrayTypeUnsafe())
-    T = AT->getElementType();
-  else if (T->isPointerType())
-    T = T->getPointeeType();
-  else
-    return QualType();
-
-  if (T.isNull() || T->isVoidType() || T->isIncompleteType() ||
-      T->isCharType() || crypdom::hasCrypDomRawType(T))
-    return QualType();
-  return T;
+  auto Extract = [](QualType Ty) -> QualType {
+    if (Ty->isArrayType()) {
+      while (const auto *AT = Ty->getAsArrayTypeUnsafe())
+        Ty = AT->getElementType();
+    } else if (Ty->isPointerType()) {
+      Ty = Ty->getPointeeType();
+      while (const auto *AT = Ty->getAsArrayTypeUnsafe())
+        Ty = AT->getElementType();
+    } else {
+      return QualType();
+    }
+    if (Ty.isNull() || Ty->isVoidType() || Ty->isIncompleteType() ||
+        Ty->isCharType() || crypdom::hasCrypDomRawType(Ty))
+      return QualType();
+    return Ty;
+  };
+  const Expr *E = Arg->IgnoreParenImpCasts();
+  if (QualType T = Extract(E->getType()); !T.isNull())
+    return T;
+  if (StripExplicitCasts) {
+    while (const auto *CE = dyn_cast<CastExpr>(E)) {
+      E = CE->getSubExpr()->IgnoreParenImpCasts();
+      if (QualType T = Extract(E->getType()); !T.isNull())
+        return T;
+    }
+  }
+  return QualType();
 }
 
 /// Extract the llvm::Constant at a specific byte offset inside an initializer.
@@ -607,15 +621,44 @@ bool tryEmitCrypDomMemCopy(CodeGenFunction &CGF, const CallExpr *E,
 
 bool tryEmitCrypDomMemSet(CodeGenFunction &CGF, const CallExpr *E, Address Dest,
                           llvm::Value *ByteVal, llvm::Value *SizeVal) {
-  if (isFunctionCrypDomSkipped(CGF) || !E || E->getNumArgs() < 3)
+  if (isFunctionCrypDomSkipped(CGF) || !E || E->getNumArgs() < 2)
     return false;
 
-  // Only rewrite memset(..., 0, ...) into encrypted NULL / encrypted 0 stores.
+  // Only rewrite memset(..., 0, ...) / bzero(..., ...) into encrypted NULL / 0 stores.
   auto *ByteCI = dyn_cast<llvm::ConstantInt>(ByteVal);
   if (!ByteCI || !ByteCI->isZero())
     return false;
 
-  QualType ElemTy = getMemOpElemType(E->getArg(0));
+  QualType ElemTy = getMemOpElemType(E->getArg(0), /*StripExplicitCasts=*/false);
+  if (ElemTy.isNull()) {
+    QualType CandTy = getMemOpElemType(E->getArg(0), /*StripExplicitCasts=*/true);
+    if (!CandTy.isNull()) {
+      bool Safe = CandTy->isPointerType();
+      if (!Safe) {
+        if (auto *CI = dyn_cast<llvm::ConstantInt>(SizeVal)) {
+          uint64_t MaxSz =
+              CGF.getContext().getTypeSizeInChars(CandTy).getQuantity();
+          // Also allow exact-or-smaller memset over a constant-size array (e.g.
+          // memset((char *)struct_arr, 0, sizeof(struct_arr))).
+          const Expr *RawArg = E->getArg(0)->IgnoreParenImpCasts();
+          while (const auto *CE = dyn_cast<CastExpr>(RawArg)) {
+            RawArg = CE->getSubExpr()->IgnoreParenImpCasts();
+            if (RawArg->getType()->isConstantArrayType()) {
+              uint64_t ArrSz =
+                  CGF.getContext().getTypeSizeInChars(RawArg->getType()).getQuantity();
+              if (ArrSz > MaxSz)
+                MaxSz = ArrSz;
+              break;
+            }
+          }
+          if (MaxSz > 0 && CI->getZExtValue() <= MaxSz)
+            Safe = true;
+        }
+      }
+      if (Safe)
+        ElemTy = CandTy;
+    }
+  }
   if (ElemTy.isNull())
     return false;
 
@@ -633,6 +676,17 @@ bool tryEmitCrypDomMemSet(CodeGenFunction &CGF, const CallExpr *E, Address Dest,
 
   if (auto *CI = dyn_cast<llvm::ConstantInt>(SizeVal)) {
     uint64_t Bytes = CI->getZExtValue();
+    if (Bytes < ElemSize) {
+      llvm::SmallVector<ProtectedSlot, 16> PrefixSlots;
+      for (const ProtectedSlot &S : Slots) {
+        if (S.ByteOffset + 8 <= Bytes)
+          PrefixSlots.push_back(S);
+      }
+      if (!PrefixSlots.empty()) {
+        emitElementZeroInit(CGF, DestI8, Bytes, PrefixSlots);
+        return true;
+      }
+    }
     if (Bytes % ElemSize == 0 && (Bytes / ElemSize) <= 4) {
       uint64_t Count = Bytes / ElemSize;
       for (uint64_t K = 0; K < Count; ++K) {
@@ -654,6 +708,34 @@ bool tryEmitCrypDomMemSet(CodeGenFunction &CGF, const CallExpr *E, Address Dest,
   llvm::Value *Zero64 = llvm::ConstantInt::get(CGF.Int64Ty, 0);
   llvm::Value *One64 = llvm::ConstantInt::get(CGF.Int64Ty, 1);
 
+  llvm::Value *StartI = Zero64;
+  // Unroll 4x for contiguous 8-byte pointer arrays (e.g. rtx[], tree[], HE*[]).
+  if (ElemSize == 8 && Slots.size() == 1 && Slots[0].ByteOffset == 0) {
+    llvm::Value *Four64 = llvm::ConstantInt::get(CGF.Int64Ty, 4);
+    llvm::Value *Count4 = Builder.CreateAnd(Count, llvm::ConstantInt::get(CGF.Int64Ty, ~uint64_t(3)));
+    llvm::BasicBlock *U4PreBB = Builder.GetInsertBlock();
+    llvm::BasicBlock *U4ChkBB = CGF.createBasicBlock("cd.mset4.chk");
+    llvm::BasicBlock *U4BodyBB = CGF.createBasicBlock("cd.mset4.body");
+    llvm::BasicBlock *U4DoneBB = CGF.createBasicBlock("cd.mset4.done");
+    Builder.CreateBr(U4ChkBB);
+    CGF.EmitBlock(U4ChkBB);
+    llvm::PHINode *I4 = Builder.CreatePHI(CGF.Int64Ty, 2, "cd.i4");
+    I4->addIncoming(Zero64, U4PreBB);
+    Builder.CreateCondBr(Builder.CreateICmpULT(I4, Count4), U4BodyBB, U4DoneBB);
+    CGF.EmitBlock(U4BodyBB);
+    llvm::Value *Off4 = Builder.CreateShl(I4, llvm::ConstantInt::get(CGF.Int64Ty, 3));
+    llvm::Value *Base4 = Builder.CreateInBoundsGEP(CGF.Int8Ty, DestI8, Off4);
+    for (unsigned K = 0; K < 4; ++K) {
+      llvm::Value *P = K ? Builder.CreateConstInBoundsGEP1_64(CGF.Int8Ty, Base4, K * 8) : Base4;
+      emitElementZeroInit(CGF, P, 8, Slots);
+    }
+    llvm::Value *NextI4 = Builder.CreateAdd(I4, Four64);
+    I4->addIncoming(NextI4, Builder.GetInsertBlock());
+    Builder.CreateBr(U4ChkBB);
+    CGF.EmitBlock(U4DoneBB);
+    StartI = Count4;
+  }
+
   llvm::BasicBlock *PreBB = Builder.GetInsertBlock();
   llvm::BasicBlock *ChkBB = CGF.createBasicBlock("cd.mset.chk");
   llvm::BasicBlock *BodyBB = CGF.createBasicBlock("cd.mset.body");
@@ -661,7 +743,7 @@ bool tryEmitCrypDomMemSet(CodeGenFunction &CGF, const CallExpr *E, Address Dest,
   Builder.CreateBr(ChkBB);
   CGF.EmitBlock(ChkBB);
   llvm::PHINode *I = Builder.CreatePHI(CGF.Int64Ty, 2, "cd.i");
-  I->addIncoming(Zero64, PreBB);
+  I->addIncoming(StartI, PreBB);
   Builder.CreateCondBr(Builder.CreateICmpULT(I, Count), BodyBB, TailBB);
   CGF.EmitBlock(BodyBB);
   llvm::Value *Off = Builder.CreateMul(I, ElemSzV);
@@ -689,10 +771,37 @@ void maybeEmitCrypDomCallocInit(CodeGenFunction &CGF, llvm::Value *PtrVal,
       crypdom::hasCrypDomRawType(DestPtrTy))
     return;
   auto *CI = dyn_cast<llvm::CallInst>(PtrVal);
-  if (!CI || CI->arg_size() != 2)
+  if (!CI)
     return;
   const llvm::Function *Callee = CI->getCalledFunction();
-  if (!Callee || Callee->getName() != "calloc")
+  if (!Callee)
+    return;
+
+  // Determine total zeroed byte count from calloc / xcalloc or explicit
+  // __attribute__((annotate("crypdom_zero_alloc:<arg_spec>"))) ("0", "1", "0,1").
+  int SizeArg0 = -1, SizeArg1 = -1;
+  llvm::StringRef Name = Callee->getName();
+  if ((Name == "calloc" || Name == "xcalloc") && CI->arg_size() == 2) {
+    SizeArg0 = 0;
+    SizeArg1 = 1;
+  } else if (Callee->hasFnAttribute("crypdom-zero-alloc")) {
+    llvm::StringRef Spec =
+        Callee->getFnAttribute("crypdom-zero-alloc").getValueAsString();
+    if (Spec == "0" && CI->arg_size() >= 1) {
+      SizeArg0 = 0;
+    } else if (Spec == "1" && CI->arg_size() >= 2) {
+      SizeArg0 = 1;
+    } else if (Spec == "2" && CI->arg_size() >= 3) {
+      SizeArg0 = 2;
+    } else if (Spec == "0,1" && CI->arg_size() >= 2) {
+      SizeArg0 = 0;
+      SizeArg1 = 1;
+    } else if (Spec == "1,2" && CI->arg_size() >= 3) {
+      SizeArg0 = 1;
+      SizeArg1 = 2;
+    }
+  }
+  if (SizeArg0 < 0)
     return;
 
   QualType ElemTy = DestPtrTy->getPointeeType();
@@ -720,9 +829,13 @@ void maybeEmitCrypDomCallocInit(CodeGenFunction &CGF, llvm::Value *PtrVal,
   Builder.CreateCondBr(IsNotNull, InitBB, DoneBB);
 
   CGF.EmitBlock(InitBB);
-  llvm::Value *Nmemb = Builder.CreateZExtOrTrunc(CI->getArgOperand(0), CGF.Int64Ty);
-  llvm::Value *Sz = Builder.CreateZExtOrTrunc(CI->getArgOperand(1), CGF.Int64Ty);
-  llvm::Value *TotalBytes = Builder.CreateMul(Nmemb, Sz);
+  llvm::Value *TotalBytes =
+      Builder.CreateZExtOrTrunc(CI->getArgOperand(SizeArg0), CGF.Int64Ty);
+  if (SizeArg1 >= 0) {
+    llvm::Value *Sz =
+        Builder.CreateZExtOrTrunc(CI->getArgOperand(SizeArg1), CGF.Int64Ty);
+    TotalBytes = Builder.CreateMul(TotalBytes, Sz);
+  }
   llvm::Value *ElemSzV = llvm::ConstantInt::get(CGF.Int64Ty, ElemSize);
   llvm::Value *Count = Builder.CreateUDiv(TotalBytes, ElemSzV);
   llvm::Value *Zero64 = llvm::ConstantInt::get(CGF.Int64Ty, 0);
@@ -990,9 +1103,9 @@ void finalizeCrypDomModule(
       (CGM.getCodeGenOpts().CrypDomFidMode == "off") ? 0U : crypdom::FID_DP;
   const uint8_t FnPtrFid =
       (CGM.getCodeGenOpts().CrypDomFidMode == "off") ? 0U : crypdom::FID_CP;
-  std::function<void(llvm::GlobalVariable &, llvm::Constant *, uint64_t)>
+  std::function<void(llvm::GlobalVariable &, llvm::Constant *, uint64_t, bool)>
       EmitSynthPtrSlots = [&](llvm::GlobalVariable &GV, llvm::Constant *C,
-                              uint64_t BaseOff) {
+                              uint64_t BaseOff, bool ForceFnPtr) {
         if (!C)
           return;
         llvm::Type *CTy = C->getType();
@@ -1043,7 +1156,7 @@ void finalizeCrypDomModule(
           const uint8_t OwnerKind = IsTLS ? 2 : (IsScalarPc ? 0 : 1);
           llvm::Constant *OwnerSym =
               (IsTLS || IsScalarPc) ? NullPtr : static_cast<llvm::Constant *>(&GV);
-          const uint8_t SlotFid = IsFuncTarget ? FnPtrFid : PtrFid;
+          const uint8_t SlotFid = (IsFuncTarget || ForceFnPtr) ? FnPtrFid : PtrFid;
           PushRec(FieldAddr, OwnerSym,
                   TargetSym, SlotFid, /*FormR=*/1, OwnerKind, TargetKind, 1);
           return;
@@ -1052,14 +1165,26 @@ void finalizeCrypDomModule(
           const llvm::StructLayout *SL = DL.getStructLayout(CS->getType());
           for (unsigned I = 0, E = CS->getNumOperands(); I < E; ++I)
             EmitSynthPtrSlots(GV, CS->getOperand(I),
-                              BaseOff + SL->getElementOffset(I));
+                              BaseOff + SL->getElementOffset(I), false);
           return;
         }
         if (auto *CA = dyn_cast<llvm::ConstantArray>(C)) {
           llvm::Type *ElemTy = CA->getType()->getElementType();
           uint64_t ElemSz = DL.getTypeAllocSize(ElemTy);
+          bool ArrayHasFuncPtr = ForceFnPtr;
+          if (!ArrayHasFuncPtr && ElemTy->isPointerTy()) {
+            for (unsigned I = 0, E = CA->getNumOperands(); I < E; ++I) {
+              if (const auto *GVOp = getUnderlyingGlobalValue(CA->getOperand(I))) {
+                if (isa<llvm::Function>(GVOp)) {
+                  ArrayHasFuncPtr = true;
+                  break;
+                }
+              }
+            }
+          }
           for (unsigned I = 0, E = CA->getNumOperands(); I < E; ++I)
-            EmitSynthPtrSlots(GV, CA->getOperand(I), BaseOff + I * ElemSz);
+            EmitSynthPtrSlots(GV, CA->getOperand(I), BaseOff + I * ElemSz,
+                              ArrayHasFuncPtr);
           return;
         }
         if (isa<llvm::ConstantAggregateZero>(C)) {
@@ -1113,7 +1238,7 @@ void finalizeCrypDomModule(
     if (Name.starts_with("llvm.") || Name.starts_with("__crypdom_"))
       continue;
     size_t Before = Records.size();
-    EmitSynthPtrSlots(GV, GV.getInitializer(), 0);
+    EmitSynthPtrSlots(GV, GV.getInitializer(), 0, false);
     if (Records.size() > Before && GV.getAlign().valueOrOne() < llvm::Align(8))
       GV.setAlignment(llvm::Align(8));
   }
