@@ -89,8 +89,9 @@ bool tryEmitCrypDomMemSet(CodeGenFunction &CGF, const CallExpr *E, Address Dest,
 
 /// Emit encrypted-NULL / encrypted-zero initialization for a calloc() result
 /// cast to a pointer type whose pointee contains CrypDom protected slots.
-void maybeEmitCrypDomCallocInit(CodeGenFunction &CGF, llvm::Value *PtrVal,
-                                QualType DestPtrTy);
+llvm::Value *maybeEmitCrypDomCallocInit(CodeGenFunction &CGF,
+                                        llvm::Value *PtrVal,
+                                        QualType DestPtrTy);
 
 /// Emit CrypDom module flags and the .crypdom_meta section for all recorded
 /// defined global variables in CGM.

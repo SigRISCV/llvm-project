@@ -2480,7 +2480,7 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
   case CK_BitCast: {
     Value *Src = Visit(E);
     if (CGF.getLangOpts().CrypDom)
-      crypdom_cg::maybeEmitCrypDomCallocInit(CGF, Src, DestTy);
+      Src = crypdom_cg::maybeEmitCrypDomCallocInit(CGF, Src, DestTy);
     llvm::Type *SrcTy = Src->getType();
     llvm::Type *DstTy = ConvertType(DestTy);
 
