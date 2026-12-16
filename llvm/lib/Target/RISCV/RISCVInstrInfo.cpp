@@ -696,7 +696,7 @@ void RISCVInstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
   if (RISCV::GPRRegClass.hasSubClassEq(RC)) {
     Opcode = RegInfo.getRegSizeInBits(RISCV::GPRRegClass) == 32 ? RISCV::SW
                                                                 : RISCV::SD;
-    Register QueryVReg = SrcReg.isVirtual() ? SrcReg : VReg;
+    Register QueryVReg = VReg.isVirtual() ? VReg : SrcReg;
     bool IsCSRSpill = (Flags & (MachineInstr::FrameSetup | MachineInstr::FrameDestroy)) != 0;
     if (Opcode == RISCV::SD && !IsCSRSpill &&
         RISCVMachineFunctionInfo::isCrypDomFunction(*MF)) {
@@ -808,7 +808,7 @@ void RISCVInstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
   if (RISCV::GPRRegClass.hasSubClassEq(RC)) {
     Opcode = RegInfo.getRegSizeInBits(RISCV::GPRRegClass) == 32 ? RISCV::LW
                                                                 : RISCV::LD;
-    Register QueryVReg = DstReg.isVirtual() ? DstReg : VReg;
+    Register QueryVReg = VReg.isVirtual() ? VReg : DstReg;
     bool IsCSRReload = (Flags & (MachineInstr::FrameSetup | MachineInstr::FrameDestroy)) != 0;
     if (Opcode == RISCV::LD && !IsCSRReload &&
         RISCVMachineFunctionInfo::isCrypDomFunction(*MF)) {
