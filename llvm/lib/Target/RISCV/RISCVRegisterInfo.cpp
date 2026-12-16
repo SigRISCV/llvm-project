@@ -159,6 +159,14 @@ BitVector RISCVRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   if (TFI->hasBP(MF))
     markSuperRegs(Reserved, RISCVABI::getBPReg()); // bp
 
+  // CrypDom FID >= 8: small LF/SF immediate offsets trigger frequent PEI
+  // frame-index materialization. Reserve t6 (X31) as a dedicated PEI scratch
+  // register so eliminateFrameIndex never triggers RegScavenger plain SD/LD
+  // emergency spills (which would wipe ShadowReg V=1 on live DomPtr GPRs).
+  if (RISCVMachineFunctionInfo::isCrypDomFunction(MF) &&
+      getCrypDomFidBits() >= 8)
+    markSuperRegs(Reserved, RISCV::X31_H); // t6
+
   // Additionally reserve dummy register used to form the register pair
   // beginning with 'x0' for instructions that take register pairs.
   markSuperRegs(Reserved, RISCV::DUMMY_REG_PAIR_WITH_X0);
@@ -573,8 +581,8 @@ bool RISCVRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       MI.getOperand(FIOperandNum + 1).ChangeToImmediate(0);
     } else if ((Opc == RISCV::CD_LF_D || Opc == RISCV::CD_LF_C ||
                 Opc == RISCV::CD_SF_D || Opc == RISCV::CD_SF_C) &&
-               ((Lo12 & 7) != 0 || Lo12 > 2040)) {
-      // CrypDom LF/SF require 8-byte aligned signed 12-bit offset [-2048,+2040].
+               !isValidCrypDomMemOffset(Lo12)) {
+      // CrypDom LF/SF require 8-byte aligned signed offset fitting in FID-narrowed imm.
       MI.getOperand(FIOperandNum + 1).ChangeToImmediate(0);
     } else if ((Opc == RISCV::PseudoRV32ZdinxLD ||
                 Opc == RISCV::PseudoRV32ZdinxSD) &&
@@ -595,15 +603,24 @@ bool RISCVRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 
   if (Offset.getScalable() || Offset.getFixed()) {
     Register DestReg;
-    if (MI.getOpcode() == RISCV::ADDI)
+    bool UseReservedScratch = false;
+    if (MI.getOpcode() == RISCV::ADDI) {
       DestReg = MI.getOperand(0).getReg();
-    else
+    } else if (RISCVMachineFunctionInfo::isCrypDomFunction(MF) &&
+               getCrypDomFidBits() >= 8 &&
+               MRI.isReserved(RISCV::X31) &&
+               !MI.readsRegister(RISCV::X31, this) &&
+               !MI.definesRegister(RISCV::X31, this)) {
+      DestReg = RISCV::X31;
+      UseReservedScratch = true;
+    } else {
       DestReg = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+    }
     adjustReg(*II->getParent(), II, DL, DestReg, FrameReg, Offset,
               MachineInstr::NoFlags, std::nullopt);
     MI.getOperand(FIOperandNum).ChangeToRegister(DestReg, /*IsDef*/false,
                                                  /*IsImp*/false,
-                                                 /*IsKill*/true);
+                                                 /*IsKill*/!UseReservedScratch);
   } else {
     MI.getOperand(FIOperandNum).ChangeToRegister(FrameReg, /*IsDef*/false,
                                                  /*IsImp*/false,
@@ -731,7 +748,7 @@ bool RISCVRegisterInfo::isFrameOffsetLegal(const MachineInstr *MI,
   unsigned Opc = MI->getOpcode();
   if (Opc == RISCV::CD_LF_D || Opc == RISCV::CD_LF_C ||
       Opc == RISCV::CD_SF_D || Opc == RISCV::CD_SF_C)
-    return isInt<12>(Offset) && (Offset & 7) == 0 && Offset <= 2040;
+    return isValidCrypDomMemOffset(Offset);
   return isInt<12>(Offset);
 }
 

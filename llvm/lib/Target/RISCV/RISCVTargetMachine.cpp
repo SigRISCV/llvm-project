@@ -639,6 +639,10 @@ bool RISCVPassConfig::addILPOpts() {
 }
 
 namespace {
+static cl::opt<unsigned> CrypDomFidBitsOpt(
+    "crypdom-fid-bits", cl::init(3), cl::Hidden,
+    cl::desc("Bit width of CrypDom FID field in 12-bit imm (3, 4, or 5)"));
+
 struct CrypDomPromotePass : PassInfoMixin<CrypDomPromotePass> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
     if (!F.getParent() || !F.getParent()->getModuleFlag("crypdom-enabled"))
@@ -694,3 +698,25 @@ bool RISCVTargetMachine::parseMachineFunctionInfo(
   PFS.MF.getInfo<RISCVMachineFunctionInfo>()->initializeBaseYamlFields(YamlMFI);
   return false;
 }
+
+namespace llvm {
+unsigned getCrypDomFidBits() {
+  unsigned B = CrypDomFidBitsOpt;
+  return (B >= 3 && B <= 12) ? B : 3;
+}
+int64_t getCrypDomOffMin() {
+  unsigned B = getCrypDomFidBits();
+  if (B >= 12)
+    return 0;
+  return -(int64_t(1) << (14 - B));
+}
+int64_t getCrypDomOffMax() {
+  unsigned B = getCrypDomFidBits();
+  if (B >= 12)
+    return 0;
+  return (int64_t(1) << (14 - B)) - 8;
+}
+bool isValidCrypDomMemOffset(int64_t Off) {
+  return (Off & 7) == 0 && Off >= getCrypDomOffMin() && Off <= getCrypDomOffMax();
+}
+} // namespace llvm

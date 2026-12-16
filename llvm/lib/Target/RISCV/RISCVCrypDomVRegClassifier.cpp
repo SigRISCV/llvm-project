@@ -617,7 +617,133 @@ public:
         C = RegClass::PlainData;
       RVFI->setCrypDomVRegClass(VReg, C);
     }
-    return false;
+
+    // CrypDom FID >= 8: small LF/SF immediate offsets cause ISel to split
+    // (base + off) into ADDI(base, adj) + lf/sf rem(tmp). EarlyMachineLICM /
+    // MachineCSE can hoist ADDI(base, adj) above a NULL check on base; if RA
+    // then spills tmp with sf.c when base == NULL, tmp = adj != 0 with V == 0
+    // triggers a CrypDom fault! Sink cross-BB / cross-call DomPtr ADDIs to
+    // their uses right before RA so derived offsets are never spilled on a
+    // NULL-base path.
+    bool SinkChanged = false;
+    MachineRegisterInfo &MutMRI = MF.getRegInfo();
+    if (getCrypDomFidBits() >= 8 && MutMRI.isSSA()) {
+      const RISCVInstrInfo *TII =
+          MF.getSubtarget<RISCVSubtarget>().getInstrInfo();
+      for (unsigned Iter = 0; Iter < 4; ++Iter) {
+        SmallVector<MachineInstr *, 32> Cands;
+        for (MachineBasicBlock &MBB : MF) {
+          for (MachineInstr &MI : MBB) {
+            if (MI.getOpcode() != RISCV::ADDI)
+              continue;
+            if (!MI.getOperand(0).isReg() || !MI.getOperand(1).isReg() ||
+                !MI.getOperand(2).isImm())
+              continue;
+            Register VReg = MI.getOperand(0).getReg();
+            Register BaseReg = MI.getOperand(1).getReg();
+            int64_t Imm = MI.getOperand(2).getImm();
+            if (!VReg.isVirtual() || !BaseReg.isVirtual() || Imm == 0)
+              continue;
+            if (RVFI->getCrypDomVRegClass(VReg) != RegClass::DomPtr)
+              continue;
+            if (MRI.getRegClass(VReg) != &RISCV::GPRRegClass ||
+                MRI.getRegClass(BaseReg) != &RISCV::GPRRegClass)
+              continue;
+            Cands.push_back(&MI);
+          }
+        }
+        bool IterChanged = false;
+        for (MachineInstr *MI : Cands) {
+          Register VReg = MI->getOperand(0).getReg();
+          Register BaseReg = MI->getOperand(1).getReg();
+          int64_t Imm = MI->getOperand(2).getImm();
+          MachineBasicBlock *DefMBB = MI->getParent();
+
+          bool NeedsSink = false;
+          SmallVector<MachineInstr *, 8> UseMIs;
+          SmallPtrSet<MachineInstr *, 8> SeenUseMI;
+          for (MachineInstr &UseMI : MRI.use_nodbg_instructions(VReg)) {
+            if (SeenUseMI.insert(&UseMI).second)
+              UseMIs.push_back(&UseMI);
+            if (UseMI.isPHI()) {
+              for (unsigned OpIdx = 1, E = UseMI.getNumOperands(); OpIdx < E;
+                   OpIdx += 2) {
+                if (UseMI.getOperand(OpIdx).isReg() &&
+                    UseMI.getOperand(OpIdx).getReg() == VReg &&
+                    UseMI.getOperand(OpIdx + 1).getMBB() != DefMBB)
+                  NeedsSink = true;
+              }
+            } else if (UseMI.getParent() != DefMBB) {
+              NeedsSink = true;
+            }
+          }
+          if (UseMIs.empty()) {
+            for (MachineOperand &MO : llvm::make_early_inc_range(MutMRI.use_operands(VReg)))
+              if (MO.isDebug())
+                MO.setReg(Register());
+            MI->eraseFromParent();
+            IterChanged = true;
+            continue;
+          }
+          if (!NeedsSink) {
+            // Check if any CALL intervenes between MI and its last use in DefMBB.
+            bool SawCall = false;
+            for (MachineBasicBlock::iterator It = std::next(MI->getIterator()),
+                                             E = DefMBB->end();
+                 It != E; ++It) {
+              if (SeenUseMI.count(&*It) && SawCall) {
+                NeedsSink = true;
+                break;
+              }
+              if (It->isCall())
+                SawCall = true;
+            }
+          }
+          if (!NeedsSink)
+            continue;
+
+          for (MachineInstr *UseMI : UseMIs) {
+            if (UseMI->isPHI()) {
+              for (unsigned OpIdx = 1, E = UseMI->getNumOperands(); OpIdx < E;
+                   OpIdx += 2) {
+                MachineOperand &MO = UseMI->getOperand(OpIdx);
+                if (!MO.isReg() || MO.getReg() != VReg)
+                  continue;
+                MachineBasicBlock *PredMBB = UseMI->getOperand(OpIdx + 1).getMBB();
+                Register Clone = MutMRI.createVirtualRegister(&RISCV::GPRRegClass);
+                BuildMI(*PredMBB, PredMBB->getFirstTerminator(),
+                        MI->getDebugLoc(), TII->get(RISCV::ADDI), Clone)
+                    .addReg(BaseReg)
+                    .addImm(Imm);
+                RVFI->setCrypDomVRegClass(Clone, RegClass::DomPtr);
+                MO.setReg(Clone);
+              }
+            } else {
+              Register Clone = MutMRI.createVirtualRegister(&RISCV::GPRRegClass);
+              BuildMI(*UseMI->getParent(), UseMI->getIterator(),
+                      UseMI->getDebugLoc(), TII->get(RISCV::ADDI), Clone)
+                  .addReg(BaseReg)
+                  .addImm(Imm);
+              RVFI->setCrypDomVRegClass(Clone, RegClass::DomPtr);
+              for (MachineOperand &MO : UseMI->operands()) {
+                if (MO.isReg() && MO.isUse() && MO.getReg() == VReg)
+                  MO.setReg(Clone);
+              }
+            }
+          }
+          for (MachineOperand &MO : llvm::make_early_inc_range(MutMRI.use_operands(VReg)))
+            if (MO.isDebug())
+              MO.setReg(Register());
+          MutMRI.clearKillFlags(BaseReg);
+          MI->eraseFromParent();
+          IterChanged = true;
+        }
+        if (!IterChanged)
+          break;
+        SinkChanged = true;
+      }
+    }
+    return SinkChanged;
   }
 
   StringRef getPassName() const override {
@@ -674,7 +800,7 @@ public:
             Opc == RISCV::CD_SF_C || Opc == RISCV::CD_SF_D) {
           if (MI.getOperand(2).isImm()) {
             int64_t Off = MI.getOperand(2).getImm();
-            if ((Off & 7) != 0 || Off < -2048 || Off > 2040) {
+            if (!isValidCrypDomMemOffset(Off)) {
               report_fatal_error(
                   Twine("CrypDomMIRVerifier: invalid LF/SF offset ") +
                   Twine(Off) + " in " + F.getName());

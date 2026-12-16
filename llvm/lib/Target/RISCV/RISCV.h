@@ -122,6 +122,10 @@ FunctionPass *createRISCVVMV0EliminationPass();
 FunctionPass *createRISCVCrypDomVRegClassifierPass();
 FunctionPass *createRISCVCrypDomMIRVerifierPass();
 FunctionPass *createRISCVCrypDomPostRASchedPass();
+unsigned getCrypDomFidBits();
+int64_t getCrypDomOffMin();
+int64_t getCrypDomOffMax();
+bool isValidCrypDomMemOffset(int64_t Off);
 void initializeRISCVCrypDomPostRASchedPass(PassRegistry &);
 void initializeRISCVVMV0EliminationPass(PassRegistry &);
 

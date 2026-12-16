@@ -1076,7 +1076,7 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
   if (RVFI->hasCrypDomCalleeSave()) {
     const RISCVInstrInfo *TII = STI.getInstrInfo();
     auto emitCrypDomStoreCS = [&](Register ValReg, int64_t Off, bool IsKill) {
-      if (Off >= -2048 && Off <= 2040 && (Off & 7) == 0) {
+      if (isValidCrypDomMemOffset(Off)) {
         BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_SF_C))
             .addReg(ValReg, getKillRegState(IsKill))
             .addReg(SPReg)
@@ -1479,7 +1479,7 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
   if (RVFI->hasCrypDomCalleeSave()) {
     const RISCVInstrInfo *TII = STI.getInstrInfo();
     auto emitCrypDomLoadCS = [&](Register DstReg, int64_t Off) {
-      if (Off >= -2048 && Off <= 2040 && (Off & 7) == 0) {
+      if (isValidCrypDomMemOffset(Off)) {
         BuildMI(MBB, MBBI, DL, TII->get(RISCV::CD_LF_C), DstReg)
             .addReg(SPReg)
             .addImm(Off)
@@ -2058,6 +2058,9 @@ void RISCVFrameLowering::processFunctionBeforeFrameFinalized(
   // representable an 11-bit signed field rather than 12-bits.
   if (!isInt<11>(MFI.estimateStackSize(MF)))
     ScavSlotsNum = 1;
+  if (STI.hasVendorXCrypDom() && getCrypDomFidBits() > 3 &&
+      static_cast<int64_t>(MFI.estimateStackSize(MF)) + 128 > getCrypDomOffMax())
+    ScavSlotsNum = std::max(ScavSlotsNum, 1u);
 
   // Far branches over 20-bit offset require a spill slot for scratch register.
   bool IsLargeFunction = !isInt<20>(estimateFunctionSizeInBytes(MF, *TII));

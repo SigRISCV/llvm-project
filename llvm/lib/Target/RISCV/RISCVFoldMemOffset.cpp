@@ -215,7 +215,7 @@ bool RISCVFoldMemOffset::foldOffset(
         assert(isInt<12>(LocalOffset));
         int64_t CombinedOffset = (uint64_t)LocalOffset + (uint64_t)I->second;
         if (IsCrypDom) {
-          if (!isShiftedInt<9, 3>(CombinedOffset))
+          if (!isValidCrypDomMemOffset(CombinedOffset))
             return false;
         } else if (!isInt<12>(CombinedOffset)) {
           return false;

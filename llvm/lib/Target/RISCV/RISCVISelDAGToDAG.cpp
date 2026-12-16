@@ -3239,7 +3239,7 @@ bool RISCVDAGToDAGISel::SelectAddrRegImmLsb000(SDValue Addr, SDValue &Base,
 
   if (CurDAG->isBaseWithConstantOffset(Addr)) {
     int64_t CVal = cast<ConstantSDNode>(Addr.getOperand(1))->getSExtValue();
-    if (isInt<12>(CVal) && (CVal & 0b111) == 0 && CVal <= 2040) {
+    if (isValidCrypDomMemOffset(CVal)) {
       Base = Addr.getOperand(0);
       if (auto *FIN = dyn_cast<FrameIndexSDNode>(Base))
         Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), VT);
@@ -3248,13 +3248,15 @@ bool RISCVDAGToDAGISel::SelectAddrRegImmLsb000(SDValue Addr, SDValue &Base,
     }
   }
 
-  // Handle ADD with large immediates [-4096,-2049] or [2041,4087]
+  // Handle ADD with large immediates reachable via 1 ADDI + 1 CrypDom lf/sf.
   if (Addr.getOpcode() == ISD::ADD && isa<ConstantSDNode>(Addr.getOperand(1))) {
     int64_t CVal = cast<ConstantSDNode>(Addr.getOperand(1))->getSExtValue();
-    if (((-2049 >= CVal && CVal >= -4096) || (4087 >= CVal && CVal >= 2041)) &&
-        (CVal & 0b111) == 0) {
-      int64_t Adj = CVal < 0 ? -2048 : 2040;
-      int64_t AdjustedOffset = CVal - Adj;
+    int64_t MinOff = getCrypDomOffMin();
+    int64_t MaxOff = getCrypDomOffMax();
+    int64_t Adj = CVal < 0 ? MinOff : MaxOff;
+    int64_t AdjustedOffset = CVal - Adj;
+    if (Adj != 0 && (CVal & 0b111) == 0 && (CVal < MinOff || CVal > MaxOff) &&
+        isInt<12>(AdjustedOffset)) {
       Base = SDValue(CurDAG->getMachineNode(
                          RISCV::ADDI, DL, VT, Addr.getOperand(0),
                          CurDAG->getSignedTargetConstant(AdjustedOffset, DL, VT)),
